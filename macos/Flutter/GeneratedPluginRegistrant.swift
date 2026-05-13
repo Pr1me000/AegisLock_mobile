@@ -6,7 +6,7 @@ import FlutterMacOS
 import Foundation
 
 import flutter_ble_peripheral
-import flutter_blue_plus_darwin
+import flutter_blue_plus
 import local_auth_darwin
 import mobile_scanner
 import shared_preferences_foundation

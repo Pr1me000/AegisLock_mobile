@@ -11,7 +11,6 @@ void main() {
 
 class AegisApp extends StatelessWidget {
   const AegisApp({super.key});
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -26,7 +25,6 @@ class AegisApp extends StatelessWidget {
 
 class AppLockWrapper extends StatefulWidget {
   const AppLockWrapper({super.key});
-
   @override
   State<AppLockWrapper> createState() => _AppLockWrapperState();
 }
@@ -40,7 +38,7 @@ class _AppLockWrapperState extends State<AppLockWrapper> with WidgetsBindingObse
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _authenticate();
+    Future.delayed(Duration.zero, () => _authenticate());
   }
 
   @override
@@ -52,144 +50,166 @@ class _AppLockWrapperState extends State<AppLockWrapper> with WidgetsBindingObse
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
-      if (!_isAuthenticating) {
-        setState(() => _isAuthenticated = false);
-      }
+      // Cancel any ongoing biometric prompt — leaving it open when the screen
+      // turns off can block the OS lock and interfere with the background service.
+      if (_isAuthenticating) auth.stopAuthentication();
+      setState(() {
+        _isAuthenticated  = false;
+        _isAuthenticating = false;
+      });
     } else if (state == AppLifecycleState.resumed) {
-      if (!_isAuthenticated && !_isAuthenticating) {
-        _authenticate();
-      }
+      if (!_isAuthenticated && !_isAuthenticating) _authenticate();
     }
   }
 
   Future<void> _authenticate() async {
     if (_isAuthenticating) return;
-
     setState(() => _isAuthenticating = true);
-
     bool authenticated = false;
     try {
       authenticated = await auth.authenticate(
-        localizedReason: 'Déverrouillez pour accéder à Aegis-Lock',
+        localizedReason: 'Accès sécurisé Aegis',
       );
     } catch (e) {
-      authenticated = true;
+      debugPrint("Auth Error: $e");
     }
-
     if (mounted) {
       setState(() {
-        _isAuthenticated = authenticated;
         _isAuthenticating = false;
+        _isAuthenticated  = authenticated;
       });
+      if (!authenticated) {
+        Future.delayed(const Duration(milliseconds: 500), () {
+          if (mounted) _authenticate();
+        });
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_isAuthenticated) {
-      return const MainNavigator();
-    }
-
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F1115),
-      body: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.lock_outline, size: 80, color: Color(0xFF64FFDA)),
-            const SizedBox(height: 30),
-            const Text(
-              "APPLICATION VERROUILLÉE",
-              style: TextStyle(color: Colors.white54, fontSize: 16, letterSpacing: 2),
-            ),
-            const SizedBox(height: 50),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF64FFDA),
-                foregroundColor: Colors.black,
-                padding: const EdgeInsets.symmetric(horizontal: 30, vertical: 15),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-              ),
-              onPressed: _authenticate,
-              icon: const Icon(Icons.fingerprint),
-              label: const Text("DÉVERROUILLER", style: TextStyle(fontWeight: FontWeight.bold)),
-            ),
-          ],
+    if (!_isAuthenticated) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF0F1115),
+        body: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.security, size: 100, color: Color(0xFF64FFDA)),
+              const SizedBox(height: 40),
+              const Text("AEGIS SYSTEM LOCKED", style: TextStyle(color: Colors.white, letterSpacing: 4, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 50),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF64FFDA), foregroundColor: Colors.black),
+                onPressed: _authenticate,
+                child: const Text("UNLOCK"),
+              )
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    }
+    return const MainNavigator();
   }
 }
 
 class MainNavigator extends StatefulWidget {
   const MainNavigator({super.key});
-
   @override
   State<MainNavigator> createState() => _MainNavigatorState();
 }
 
 class _MainNavigatorState extends State<MainNavigator> {
   int _currentIndex = 0;
+  final List<Widget> _pages = [const DashboardPage(), const DevicesPage(), const SettingsPage()];
 
-  final List<Widget> _pages = [
-    const DashboardPage(),
-    const DevicesPage(),
-    const SettingsPage(),
+  static const Color _cyan   = Color(0xFF64FFDA);
+  static const Color _card   = Color(0xFF161920);
+  static const Color _border = Color(0xFF1E2530);
+
+  static const List<_NavItem> _navItems = [
+    _NavItem(icon: Icons.shield_outlined,     activeIcon: Icons.shield,       label: "AEGIS"),
+    _NavItem(icon: Icons.track_changes,       activeIcon: Icons.track_changes, label: "SONAR"),
+    _NavItem(icon: Icons.tune,                activeIcon: Icons.tune,          label: "CONFIG"),
   ];
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       extendBody: true,
-      body: _pages[_currentIndex],
+      backgroundColor: const Color(0xFF0F1115),
+      body: IndexedStack(index: _currentIndex, children: _pages),
       bottomNavigationBar: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.only(left: 20, right: 20, bottom: 20),
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
           child: Container(
-            height: 65,
+            height: 68,
             decoration: BoxDecoration(
-              color: const Color(0xFF161920),
-              borderRadius: BorderRadius.circular(35),
+              color: _card,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: _border),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withOpacity(0.5),
-                  blurRadius: 10,
-                  offset: const Offset(0, 5),
-                )
+                  blurRadius: 20,
+                  offset: const Offset(0, 8),
+                ),
               ],
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                IconButton(
-                  icon: Icon(
-                    Icons.shield, 
-                    size: 28, 
-                    color: _currentIndex == 0 ? const Color(0xFF64FFDA) : Colors.white38
+              children: List.generate(_navItems.length, (i) {
+                final item = _navItems[i];
+                final active = _currentIndex == i;
+                return Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _currentIndex = i),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                      decoration: active
+                          ? BoxDecoration(
+                              color: _cyan.withOpacity(0.1),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: _cyan.withOpacity(0.25)),
+                            )
+                          : null,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            active ? item.activeIcon : item.icon,
+                            color: active ? _cyan : Colors.white.withOpacity(0.3),
+                            size: 22,
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            item.label,
+                            style: TextStyle(
+                              color: active ? _cyan : Colors.white.withOpacity(0.25),
+                              fontFamily: 'monospace',
+                              fontSize: 9,
+                              fontWeight: active ? FontWeight.bold : FontWeight.normal,
+                              letterSpacing: 1.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                  onPressed: () => setState(() => _currentIndex = 0),
-                ),
-                IconButton(
-                  icon: Icon(
-                    Icons.track_changes, 
-                    size: 28, 
-                    color: _currentIndex == 1 ? const Color(0xFF64FFDA) : Colors.white38
-                  ),
-                  onPressed: () => setState(() => _currentIndex = 1),
-                ),
-                IconButton(
-                  icon: Icon(
-                    Icons.settings, 
-                    size: 28, 
-                    color: _currentIndex == 2 ? const Color(0xFF64FFDA) : Colors.white38
-                  ),
-                  onPressed: () => setState(() => _currentIndex = 2),
-                ),
-              ],
+                );
+              }),
             ),
           ),
         ),
       ),
     );
   }
+}
+
+class _NavItem {
+  const _NavItem({required this.icon, required this.activeIcon, required this.label});
+  final IconData icon;
+  final IconData activeIcon;
+  final String label;
 }

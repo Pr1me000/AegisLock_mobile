@@ -1,0 +1,486 @@
+package com.example.aegislock
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPublicKeySpec
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Android-side ECIES client for AegisLock.
+ *
+ * Implements:
+ * - Phase 1: ephemeral P-256 ECDH over GATT (token || PK_phone -> notify PK_dev)
+ * - Phase 2: AES-256-GCM encryption and returns manufacturerData bytes:
+ *     counter(4) || ciphertext || tag(16)
+ *
+ * Important: private key objects cannot be securely zeroized with the standard Java APIs.
+ * This implementation follows best-effort: keys are ephemeral (never persisted) and all
+ * byte[] secrets are wiped immediately after use.
+ */
+class EciesBleClient(private val context: Context) {
+
+    companion object {
+        private const val TAG = "AegisECIES"
+        // Phase 1 — ECIES key exchange service and characteristic (as per spec).
+        val GATT_SERVICE_UUID: UUID = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe8")
+        val GATT_CHAR_UUID: UUID    = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe1")
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        // One command per session (as per spec: zeroize aes_key then redo Phase 1)
+        private const val INITIAL_COUNTER = 0
+    }
+
+    fun buildEncryptedManufacturerData(
+        deviceAddress: String,
+        identifier: String,
+        command: String,
+        payload: String? = null,
+        timeoutMs: Long = 12_000L,
+    ): ByteArray {
+        val token = sha256(identifier.toByteArray(Charsets.UTF_8))
+        val keyPair = generateP256KeyPair()
+        val pkPhone = encodeUncompressed(keyPair.public)
+
+        val pkDev = performGattKeyExchange(
+            deviceAddress = deviceAddress,
+            token = token,
+            pkPhone = pkPhone,
+            timeoutMs = timeoutMs,
+        )
+
+        val sharedSecret = ecdhP256(keyPair.private, pkDev)
+        try {
+            val info = pkPhone + pkDev
+            val aesKey = hkdfSha256(ikm = sharedSecret, salt = token, info = info, length = 32)
+            try {
+                // Counter is strictly increasing within a session; with one command/session, first value is 1.
+                val counter = INITIAL_COUNTER + 1
+                val counterBytes = uint32be(counter)
+                val iv = counterBytes + ByteArray(8) { 0 }
+
+                val plaintext = if (payload != null) {
+                    payload.toByteArray(Charsets.UTF_8)
+                } else {
+                    val normalized = command.lowercase(Locale.ROOT)
+                    when (normalized) {
+                        "lock" -> "lock"
+                        "unlock" -> "unlock"
+                        else -> throw IllegalArgumentException("Unsupported command: $command")
+                    }.toByteArray(Charsets.UTF_8)
+                }
+
+                val cipherAndTag = aes256GcmEncrypt(
+                    key = aesKey,
+                    iv = iv,
+                    plaintext = plaintext,
+                )
+
+                return counterBytes + cipherAndTag
+            } finally {
+                zeroize(aesKey)
+            }
+        } finally {
+            zeroize(sharedSecret)
+            // best-effort: let keyPair / private key go out of scope; never persisted.
+        }
+    }
+
+    private fun generateP256KeyPair(): KeyPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        return kpg.generateKeyPair()
+    }
+
+    private fun encodeUncompressed(publicKey: PublicKey): ByteArray {
+        val ecPub = publicKey as? ECPublicKey
+            ?: throw IllegalArgumentException("Expected ECPublicKey")
+
+        val w = ecPub.w
+        val x = bigIntToFixed32(w.affineX.toByteArray())
+        val y = bigIntToFixed32(w.affineY.toByteArray())
+        return byteArrayOf(0x04) + x + y
+    }
+
+    private fun bigIntToFixed32(src: ByteArray): ByteArray {
+        // BigInteger.toByteArray() can be 33 bytes with a leading 0x00 sign byte.
+        val raw = when {
+            src.size == 32 -> src
+            src.size == 33 && src[0] == 0.toByte() -> src.copyOfRange(1, 33)
+            src.size < 32 -> ByteArray(32 - src.size) { 0 } + src
+            else -> throw IllegalArgumentException("Invalid coordinate length: ${src.size}")
+        }
+        return raw
+    }
+
+    private fun sha256(data: ByteArray): ByteArray {
+        return MessageDigest.getInstance("SHA-256").digest(data)
+    }
+
+    private fun uint32be(value: Int): ByteArray {
+        return ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(value).array()
+    }
+
+    private fun aes256GcmEncrypt(key: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val spec = GCMParameterSpec(128, iv)
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), spec)
+        return cipher.doFinal(plaintext) // ciphertext || tag(16)
+    }
+
+    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
+        val prk = hmacSha256(key = salt, data = ikm)
+        try {
+            val hashLen = 32
+            val n = (length + hashLen - 1) / hashLen
+            if (n > 255) throw IllegalArgumentException("HKDF length too large")
+
+            val okm = ByteArray(length)
+            var t = ByteArray(0)
+            var offset = 0
+
+            for (i in 1..n) {
+                val input = t + info + byteArrayOf(i.toByte())
+                t = hmacSha256(key = prk, data = input)
+
+                val toCopy = minOf(hashLen, length - offset)
+                System.arraycopy(t, 0, okm, offset, toCopy)
+                offset += toCopy
+            }
+
+            return okm
+        } finally {
+            zeroize(prk)
+        }
+    }
+
+    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(data)
+    }
+
+    private fun ecdhP256(privateKey: PrivateKey, peerUncompressed: ByteArray): ByteArray {
+        val peerPublicKey = decodeUncompressedP256PublicKey(peerUncompressed)
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(privateKey)
+        ka.doPhase(peerPublicKey, true)
+        return ka.generateSecret()
+    }
+
+    private fun decodeUncompressedP256PublicKey(uncompressed: ByteArray): PublicKey {
+        require(uncompressed.size == 65) { "PK must be 65 bytes" }
+        require(uncompressed[0] == 0x04.toByte()) { "PK must be uncompressed (0x04 prefix)" }
+
+        val x = uncompressed.copyOfRange(1, 33)
+        val y = uncompressed.copyOfRange(33, 65)
+
+        val params = AlgorithmParameters.getInstance("EC")
+        params.init(ECGenParameterSpec("secp256r1"))
+        val ecSpec = params.getParameterSpec(ECParameterSpec::class.java)
+
+        val point = java.security.spec.ECPoint(
+            java.math.BigInteger(1, x),
+            java.math.BigInteger(1, y),
+        )
+        val pubSpec = ECPublicKeySpec(point, ecSpec)
+        val kf = KeyFactory.getInstance("EC")
+        return kf.generatePublic(pubSpec)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun performGattKeyExchange(
+        deviceAddress: String,
+        token: ByteArray,
+        pkPhone: ByteArray,
+        timeoutMs: Long,
+    ): ByteArray {
+        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = bluetoothManager.adapter ?: throw IllegalStateException("Bluetooth adapter unavailable")
+
+        val device = try {
+            adapter.getRemoteDevice(deviceAddress)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("Invalid device address: $deviceAddress", e)
+        }
+
+        val latch = CountDownLatch(1)
+        var resultPkDev: ByteArray? = null
+        var failure: Throwable? = null
+
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                Log.d(TAG, "onConnectionStateChange status=$status newState=$newState")
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    failure = IllegalStateException("GATT connection failed (status=$status)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                when (newState) {
+                    BluetoothGatt.STATE_CONNECTED -> {
+                        Log.d(TAG, "Connected — requesting MTU 512")
+                        gatt.requestMtu(512)
+                    }
+                    BluetoothGatt.STATE_DISCONNECTED -> {
+                        Log.d(TAG, "Disconnected (resultPkDev=${resultPkDev != null})")
+                        if (resultPkDev == null && failure == null) {
+                            failure = IllegalStateException("Disconnected before receiving PK_dev")
+                        }
+                        latch.countDown()
+                        safeClose(gatt)
+                    }
+                }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                Log.d(TAG, "onMtuChanged mtu=$mtu status=$status")
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    failure = IllegalStateException("MTU request failed (status=$status)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+                gatt.discoverServices()
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                Log.d(TAG, "onServicesDiscovered status=$status")
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    failure = IllegalStateException("Service discovery failed (status=$status)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                val allServices = gatt.services.map { s ->
+                    "${s.uuid} → chars: ${s.characteristics.map { it.uuid }}"
+                }
+                Log.d(TAG, "Services discovered:\n${allServices.joinToString("\n")}")
+
+                val service = gatt.getService(GATT_SERVICE_UUID)
+                val characteristic = service?.getCharacteristic(GATT_CHAR_UUID)
+
+                if (characteristic == null) {
+                    failure = IllegalStateException(
+                        "AEGIS ECIES characteristic not found.\n" +
+                        "Expected service=$GATT_SERVICE_UUID char=$GATT_CHAR_UUID\n" +
+                        "Seen: ${allServices.take(8).joinToString(" | ")}"
+                    )
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+                Log.d(TAG, "ECIES characteristic found")
+
+                val notified = gatt.setCharacteristicNotification(characteristic, true)
+                if (!notified) {
+                    failure = IllegalStateException("setCharacteristicNotification failed")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                val cccd = characteristic.getDescriptor(CCCD_UUID)
+                if (cccd == null) {
+                    failure = IllegalStateException("CCCD descriptor not found")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                val ok = writeDescriptorCompat(gatt, cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (!ok) {
+                    failure = IllegalStateException("writeDescriptor failed")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                }
+            }
+
+            override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                Log.d(TAG, "onDescriptorWrite status=$status char=${descriptor.characteristic.uuid}")
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    failure = IllegalStateException("Descriptor write failed (status=$status)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                val characteristic = descriptor.characteristic
+                if (characteristic.uuid != GATT_CHAR_UUID) return
+
+                Log.d(TAG, "Writing TOKEN(32)||PK_phone(65) = 97 bytes")
+                val payload = token + pkPhone // 32 + 65 = 97
+                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+
+                val ok = writeCharacteristicCompat(gatt, characteristic, payload)
+                if (!ok) {
+                    failure = IllegalStateException("Characteristic write failed (writeCharacteristic returned false)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                }
+            }
+
+            override fun onCharacteristicWrite(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int,
+            ) {
+                Log.d(TAG, "onCharacteristicWrite status=$status")
+                if (characteristic.uuid != GATT_CHAR_UUID) return
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    failure = IllegalStateException("Token||PK_phone write failed (status=$status)")
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+                Log.d(TAG, "Write confirmed — waiting for PK_dev notify")
+            }
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                handleNotify(gatt, characteristic, characteristic.value)
+            }
+
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+            ) {
+                handleNotify(gatt, characteristic, value)
+            }
+
+            private fun handleNotify(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+                Log.d(TAG, "onCharacteristicChanged uuid=${characteristic.uuid} len=${value.size}")
+                if (characteristic.uuid != GATT_CHAR_UUID) return
+                if (value.size != 65 || value[0] != 0x04.toByte()) {
+                    failure = IllegalStateException(
+                        "Invalid PK_dev received (len=${value.size}, first=0x${value.firstOrNull()?.toString(16) ?: "?"})"
+                    )
+                    latch.countDown()
+                    safeDisconnect(gatt)
+                    return
+                }
+
+                Log.d(TAG, "PK_dev received (65 bytes) — ECIES Phase 1 complete")
+                resultPkDev = value.copyOf()
+                latch.countDown()
+                safeDisconnect(gatt)
+            }
+        }
+
+        // connectGatt MUST be called from a thread with a Looper (main thread).
+        // Calling from a background executor thread causes callbacks to never fire on some devices.
+        val gattRef = AtomicReference<BluetoothGatt?>()
+        val connectLatch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            Log.d(TAG, "Connecting GATT to $deviceAddress")
+            gattRef.set(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    device.connectGatt(context, false, callback)
+                }
+            )
+            connectLatch.countDown()
+        }
+        connectLatch.await(2, TimeUnit.SECONDS)
+        val gatt = gattRef.get() ?: throw IllegalStateException("connectGatt returned null")
+
+        try {
+            val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!completed) {
+                throw IllegalStateException("Timeout waiting for PK_dev")
+            }
+            failure?.let { throw it }
+            return resultPkDev ?: throw IllegalStateException("PK_dev missing")
+        } finally {
+            safeDisconnect(gatt)
+            safeClose(gatt)
+        }
+    }
+
+    private fun writeDescriptorCompat(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, value: ByteArray): Boolean {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                descriptor.value = value
+                gatt.writeDescriptor(descriptor)
+            }
+        }
+    }
+
+    private fun writeCharacteristicCompat(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeCharacteristic(
+                characteristic,
+                value,
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            ) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                characteristic.value = value
+                gatt.writeCharacteristic(characteristic)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun safeDisconnect(gatt: BluetoothGatt?) {
+        try {
+            gatt?.disconnect()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun safeClose(gatt: BluetoothGatt?) {
+        try {
+            gatt?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun zeroize(bytes: ByteArray) {
+        bytes.fill(0)
+    }
+}
