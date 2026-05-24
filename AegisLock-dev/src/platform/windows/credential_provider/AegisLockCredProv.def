@@ -1,0 +1,9 @@
+; AegisLock - AegisLockCredProv.def
+; Exports COM minimaux requis pour une DLL Credential Provider.
+LIBRARY AegisLockCredProv
+
+EXPORTS
+    DllGetClassObject       PRIVATE
+    DllCanUnloadNow         PRIVATE
+    DllRegisterServer       PRIVATE
+    DllUnregisterServer     PRIVATE

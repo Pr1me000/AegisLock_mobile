@@ -1,0 +1,68 @@
+README.md : à refaire
+Apparaige une seule fois dès le login, plus jamais après sauf si appareil supprimé
+
+
+UI :
+
+Apèrs le login on est pas vraiment sur la page dashboard
+Mettre en place une procédure de configuration ?
+Quand l'app spawn il faudrait la mettre en plein écran
+Régler le logo correctement (trop dézoomé)
+// Tous les trucs d'au dessus en pause
+
+Gros changement : appairage de l'appareil
+Dès le premier lancement de l'app on suit un "tutoriel d'installation", il a pour but de faire les deux choses suivantes : nous faire appairer notre appareil et choisir les réglages de bases
+Donc une fois que l'appareil est appairé, on arrive dans le l'interface principal le dashboard et on ne repasse plus par la procédure d'appairage unless on oublie l'appareil
+
+
+===========================================================================
+PORT WINDOWS (en cours de spécification)
+===========================================================================
+
+Objectif : faire tourner AegisLock sous Windows en plus de Linux.
+Le téléphone reste identique — c'est uniquement le client desktop qui se dédouble.
+
+Spec crypto Windows : à fournir par l'utilisateur dans docs/crypto/ (à venir).
+Une fois reçue → relire, comparer avec docs/crypto/appairage-et-chiffrement.md
+(spec Linux actuelle), identifier ce qui change et ce qui reste partageable.
+
+Stratégie de séparation OS :
+- Créer un sous-module `src/platform/` avec :
+    - `linux.py`  : implémentations actuelles (loginctl, gdbus, etc.)
+    - `windows.py`: implémentations Win32 (LockWorkStation, etc.)
+    - `__init__.py`: détecte `sys.platform` au runtime et réexporte la bonne API
+- Tout code OS-specific actuellement inliné dans `src/ble/ble.py`
+  (fonctions `ble_lock_computer` / `ble_unlock_computer`) doit migrer vers
+  `src/platform/`.
+- `src/ble/ble.py`, `src/gatt/gatt.py`, `src/persistence.py`, et l'UI restent
+  OS-neutres et appellent l'API de `src/platform/`.
+
+Points durs Windows identifiés :
+- LOCK : trivial via `ctypes.windll.user32.LockWorkStation()`.
+- UNLOCK : impossible depuis un process user classique. La session verrouillée
+  est gérée par Winlogon dans une session sécurisée séparée. Pour déverrouiller :
+    * écrire un Credential Provider (DLL C++/COM enregistré dans le registre),
+      qui tourne sur l'écran de verrouillage et écoute le BLE lui-même
+      (ou se synchronise avec un service Windows via named pipe / RPC).
+    * → bien plus lourd que sous Linux où `loginctl unlock-session` suffit.
+- BLE : bleak supporte Windows (WinRT) mais bless a des limitations connues
+  côté serveur GATT / advertising sous Windows. À tester avant de s'engager.
+- UI : GTK3 sous Windows est installable mais douloureux (MSYS2). Évaluer si
+  on garde GTK ou si on prévoit une UI dédiée Windows (Qt ? WinUI ?).
+
+Étape 0 (avant tout code Windows) :
+- Lire la spec crypto Windows que l'utilisateur va fournir.
+- Décider de la stratégie unlock : Credential Provider seul, ou service +
+  Credential Provider léger.
+- Refactor préalable Linux : extraire `src/platform/linux.py` pour que la
+  séparation soit déjà en place quand on ajoute Windows.
+
+
+Questions à venir (pas besoin de traiter pour l'instant) :
+
+
+Connexion utilisateur
+--> on ne passe plus directement via l'app, on se connecte via notre navigateur, à l'aide du compte créé sur le site web au préalable (cookie ?)
+
+Installation ?
+--> Comment faire en sorte de rendre notre application isntallable ? Obfusquer le code source ?

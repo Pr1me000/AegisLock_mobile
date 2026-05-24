@@ -42,7 +42,11 @@ class MainActivity : FlutterFragmentActivity() {
 						return@setMethodCallHandler
 					}
 
+					// Stop background BLE scan to free controller resources for GATT.
+					LockForegroundService.pauseScanForGatt()
+
 					executor.execute {
+						Thread.sleep(100) // wait for scan to fully stop
 						try {
 							val bytes = client.buildEncryptedManufacturerData(
 								deviceAddress = deviceAddress,
@@ -51,8 +55,10 @@ class MainActivity : FlutterFragmentActivity() {
 								payload       = payload,
 								timeoutMs     = timeoutMs,
 							)
+							LockForegroundService.resumeScanAfterGatt(600)
 							runOnUiThread { result.success(bytes) }
 						} catch (t: Throwable) {
+							LockForegroundService.resumeScanAfterGatt(600)
 							runOnUiThread { result.error("ecies_failed", t.message ?: t.toString(), null) }
 						}
 					}
@@ -71,6 +77,7 @@ class MainActivity : FlutterFragmentActivity() {
 					val targetAddress  = args["targetAddress"]  as? String ?: ""
 					val identifier     = args["identifier"]     as? String ?: ""
 					val threshold      = (args["threshold"] as? Number)?.toInt() ?: -70
+					val autoUnlock     = args["autoUnlock"] as? Boolean ?: false
 
 					if (targetAddress.isBlank() || identifier.isBlank()) {
 						result.error("bad_args", "targetAddress and identifier required", null)
@@ -79,16 +86,18 @@ class MainActivity : FlutterFragmentActivity() {
 
 					// Persist for START_STICKY restart (no intent extras on restart)
 					getSharedPreferences("aegislock_bg", Context.MODE_PRIVATE).edit()
-						.putString(LockForegroundService.EXTRA_TARGET,     targetAddress)
-						.putString(LockForegroundService.EXTRA_IDENTIFIER, identifier)
-						.putInt   (LockForegroundService.EXTRA_THRESHOLD,  threshold)
+						.putString(LockForegroundService.EXTRA_TARGET,      targetAddress)
+						.putString(LockForegroundService.EXTRA_IDENTIFIER,  identifier)
+						.putInt   (LockForegroundService.EXTRA_THRESHOLD,   threshold)
+						.putBoolean(LockForegroundService.EXTRA_AUTO_UNLOCK, autoUnlock)
 						.apply()
 
 					val intent = Intent(this, LockForegroundService::class.java).apply {
 						action = LockForegroundService.ACTION_START
-						putExtra(LockForegroundService.EXTRA_TARGET,     targetAddress)
-						putExtra(LockForegroundService.EXTRA_IDENTIFIER, identifier)
-						putExtra(LockForegroundService.EXTRA_THRESHOLD,  threshold)
+						putExtra(LockForegroundService.EXTRA_TARGET,      targetAddress)
+						putExtra(LockForegroundService.EXTRA_IDENTIFIER,  identifier)
+						putExtra(LockForegroundService.EXTRA_THRESHOLD,   threshold)
+						putExtra(LockForegroundService.EXTRA_AUTO_UNLOCK, autoUnlock)
 					}
 
 					if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

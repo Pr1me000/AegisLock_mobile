@@ -1,0 +1,7 @@
+PyGObject
+qrcode
+Pillow
+cryptography
+bleak
+bless
+pywin32; sys_platform == "win32"

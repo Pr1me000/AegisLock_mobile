@@ -73,16 +73,34 @@ class EciesBleClient(private val context: Context) {
         val keyPair = generateP256KeyPair()
         val pkPhone = encodeUncompressed(keyPair.public)
 
-        val pkDev = performGattKeyExchange(
-            deviceAddress = deviceAddress,
-            token = token,
-            pkPhone = pkPhone,
-            timeoutMs = timeoutMs,
-        )
+        // Retry once on transient GATT failures (e.g. Android error 133).
+        var pkDev: ByteArray? = null
+        var lastErr: Throwable? = null
+        for (attempt in 0 until 2) {
+            try {
+                pkDev = performGattKeyExchange(
+                    deviceAddress = deviceAddress,
+                    token = token,
+                    pkPhone = pkPhone,
+                    timeoutMs = timeoutMs,
+                )
+                break
+            } catch (e: Exception) {
+                lastErr = e
+                Log.w(TAG, "GATT attempt ${attempt + 1} failed: ${e.message}")
+                if (attempt == 0) Thread.sleep(300) // safeClose already freed the slot; 300ms is enough
+            }
+        }
+        val resolvedPkDev = pkDev ?: throw (lastErr ?: IllegalStateException("GATT key exchange failed"))
 
-        val sharedSecret = ecdhP256(keyPair.private, pkDev)
+        // Give the PC's BLE scanner time to resume after GATT connection teardown.
+        // BlueZ briefly pauses its scan duty cycle during link-layer cleanup; advertising
+        // too soon puts the first packets in that dead window and the PC misses them.
+        Thread.sleep(350)
+
+        val sharedSecret = ecdhP256(keyPair.private, resolvedPkDev)
         try {
-            val info = pkPhone + pkDev
+            val info = pkPhone + resolvedPkDev
             val aesKey = hkdfSha256(ikm = sharedSecret, salt = token, info = info, length = 32)
             try {
                 // Counter is strictly increasing within a session; with one command/session, first value is 1.
@@ -246,6 +264,7 @@ class EciesBleClient(private val context: Context) {
                     failure = IllegalStateException("GATT connection failed (status=$status)")
                     latch.countDown()
                     safeDisconnect(gatt)
+                    safeClose(gatt) // free GATT slot immediately so retries don't hit status=147
                     return
                 }
 
@@ -266,13 +285,8 @@ class EciesBleClient(private val context: Context) {
             }
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-                Log.d(TAG, "onMtuChanged mtu=$mtu status=$status")
-                if (status != BluetoothGatt.GATT_SUCCESS) {
-                    failure = IllegalStateException("MTU request failed (status=$status)")
-                    latch.countDown()
-                    safeDisconnect(gatt)
-                    return
-                }
+                Log.d(TAG, "onMtuChanged mtu=$mtu status=$status — proceeding regardless")
+                // MTU negotiation failure is non-fatal; continue with service discovery.
                 gatt.discoverServices()
             }
 

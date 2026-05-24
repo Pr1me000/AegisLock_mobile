@@ -13,11 +13,13 @@ class BackgroundLockService {
     required String targetAddress,
     required String identifier,
     required int threshold,
+    bool autoUnlock = false,
   }) async {
     await _channel.invokeMethod<void>('startAutoLockService', {
       'targetAddress': targetAddress,
       'identifier':    identifier,
       'threshold':     threshold,
+      'autoUnlock':    autoUnlock,
     });
   }
 
