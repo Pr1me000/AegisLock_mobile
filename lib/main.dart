@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'auth_grace.dart';
+import 'background_lock_service.dart';
+import 'permissions.dart';
 import 'screens/dashboard.dart';
 import 'screens/onboarding.dart';
 import 'screens/settings.dart';
@@ -47,166 +47,18 @@ class _AegisAppState extends State<AegisApp> {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0F1117),
+        scaffoldBackgroundColor: const Color(0xFF0B0D14),
         colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF4067D0),
-          surface: Color(0xFF161920),
+          primary: Color(0xFF4F7EFF),
+          surface: Color(0xFF111520),
         ),
       ),
       home: _loading
-          ? const Scaffold(backgroundColor: Color(0xFF0F1117))
+          ? const Scaffold(backgroundColor: Color(0xFF0B0D14))
           : _showOnboarding
               ? OnboardingScreen(onFinish: _onOnboardingDone)
-              : const AppLockWrapper(),
+              : const MainNavigator(),
     );
-  }
-}
-
-// ── App lock ───────────────────────────────────────────────────────────────
-
-class AppLockWrapper extends StatefulWidget {
-  const AppLockWrapper({super.key});
-  @override
-  State<AppLockWrapper> createState() => _AppLockWrapperState();
-}
-
-class _AppLockWrapperState extends State<AppLockWrapper>
-    with WidgetsBindingObserver {
-  bool _isAuthenticated = false;
-  bool _isAuthenticating = false;
-  final LocalAuthentication auth = LocalAuthentication();
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    Future.delayed(Duration.zero, () => _authenticate());
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      if (_isAuthenticating) auth.stopAuthentication();
-      // Only lock if outside grace period
-      if (!AuthGrace.withinGrace) {
-        setState(() {
-          _isAuthenticated  = false;
-          _isAuthenticating = false;
-        });
-      }
-    } else if (state == AppLifecycleState.resumed) {
-      if (!_isAuthenticated && !_isAuthenticating) {
-        if (AuthGrace.withinGrace) {
-          setState(() => _isAuthenticated = true);
-        } else {
-          _authenticate();
-        }
-      }
-    }
-  }
-
-  Future<void> _authenticate() async {
-    if (_isAuthenticating) return;
-    setState(() => _isAuthenticating = true);
-    bool authenticated = false;
-    try {
-      authenticated = await auth.authenticate(
-        localizedReason: 'Accès sécurisé Aegis',
-        biometricOnly: true,
-      );
-    } catch (e) {
-      debugPrint("Auth Error: $e");
-    }
-    if (mounted) {
-      if (authenticated) AuthGrace.record();
-      setState(() {
-        _isAuthenticating = false;
-        _isAuthenticated  = authenticated;
-      });
-      if (!authenticated) {
-        Future.delayed(const Duration(milliseconds: 500), () {
-          if (mounted) _authenticate();
-        });
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (!_isAuthenticated) {
-      return Scaffold(
-        backgroundColor: const Color(0xFF0F1117),
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 48),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  width: 72, height: 72,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF4067D0).withOpacity(0.07),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                        color: const Color(0xFF4067D0).withOpacity(0.18)),
-                  ),
-                  child: const Icon(Icons.shield_outlined,
-                      size: 32, color: Color(0xFF4067D0)),
-                ),
-                const SizedBox(height: 24),
-                const Text(
-                  "Aegis Lock",
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 22,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  "Empreinte ou Face ID requis",
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.3), fontSize: 13),
-                ),
-                const SizedBox(height: 56),
-                GestureDetector(
-                  onTap: _authenticate,
-                  child: Container(
-                    width: 64, height: 64,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: const Color(0xFF4067D0).withOpacity(0.08),
-                      border: Border.all(
-                          color: const Color(0xFF4067D0).withOpacity(0.22)),
-                    ),
-                    child: const Icon(Icons.fingerprint,
-                        color: Color(0xFF4067D0), size: 30),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  _isAuthenticating
-                      ? "Vérification…"
-                      : "Appuyer pour déverrouiller",
-                  style: TextStyle(
-                    color: Colors.white.withOpacity(0.22),
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-    return const MainNavigator();
   }
 }
 
@@ -218,14 +70,66 @@ class MainNavigator extends StatefulWidget {
   State<MainNavigator> createState() => _MainNavigatorState();
 }
 
-class _MainNavigatorState extends State<MainNavigator> {
+class _MainNavigatorState extends State<MainNavigator>
+    with SingleTickerProviderStateMixin {
   int _currentIndex = 0;
   VoidCallback? _refreshDashboard;
   late final PageController _pageController = PageController();
+  bool _showTabHint = false;
 
-  static const Color _accent = Color(0xFF4067D0);
-  static const Color _card   = Color(0xFF161920);
-  static const Color _border = Color(0xFF232840);
+  late final AnimationController _pulseCtrl;
+  late final Animation<double>   _pulseAnim;
+
+  static const Color _accent = Color(0xFF4F7EFF);
+  static const Color _bg     = Color(0xFF0B0D14);
+  static const Color _card   = Color(0xFF111520);
+  static const Color _border = Color(0xFF1C2035);
+
+  @override
+  void initState() {
+    super.initState();
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 380),
+    )..repeat(reverse: true);
+    _pulseAnim = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut);
+    _autoRestartService();
+    _loadHintState();
+  }
+
+  Future<void> _loadHintState() async {
+    final prefs    = await SharedPreferences.getInstance();
+    final paired   = prefs.getString('pairing_identifier') != null;
+    final hintDone = prefs.getBool('tab_hint_done') ?? false;
+    if (mounted) setState(() => _showTabHint = !hintDone && !paired);
+  }
+
+  Future<void> _autoRestartService() async {
+    // Request BLE (scan/advertise/connect) + notification permissions before any
+    // advertise happens — without BLUETOOTH_ADVERTISE the radio call crashes the app.
+    // Idempotent: already-granted permissions return instantly with no prompt.
+    await AegisPermissions.ensure();
+
+    final prefs = await SharedPreferences.getInstance();
+    if (!(prefs.getBool('auto_lock_enabled') ?? false)) return;
+    final addr = prefs.getString('target_device_id');
+    final id   = prefs.getString('pairing_identifier');
+    if (addr == null || id == null) return;
+    final rawThreshold = prefs.get('auto_lock_threshold');
+    final threshold    = rawThreshold != null ? (rawThreshold as num).toInt() : -65;
+    final rawDelay     = prefs.get('auto_lock_delay');
+    final delay        = rawDelay != null ? (rawDelay as num).toInt() : 10;
+    final autoUnlock   = prefs.getBool('auto_unlock_enabled') ?? false;
+    try {
+      await BackgroundLockService.start(
+        targetAddress: addr,
+        identifier:    id,
+        threshold:     threshold,
+        delay:         delay,
+        autoUnlock:    autoUnlock,
+      );
+    } catch (_) {}
+  }
 
   static const List<_NavItem> _navItems = [
     _NavItem(icon: Icons.shield_outlined, activeIcon: Icons.shield, label: "Aegis"),
@@ -234,23 +138,36 @@ class _MainNavigatorState extends State<MainNavigator> {
 
   @override
   void dispose() {
+    _pulseCtrl.dispose();
     _pageController.dispose();
     super.dispose();
   }
 
   Future<void> _onTabTap(int i) async {
     if (i == _currentIndex) return;
-    if (i == 0 && _currentIndex != 0) _refreshDashboard?.call();
+    if (i == 1 && _showTabHint) {
+      // Première visite sur Config → efface la flèche de l'onglet définitivement
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('tab_hint_done', true);
+      if (mounted) setState(() => _showTabHint = false);
+    }
+    if (i == 0 && _currentIndex != 0) {
+      _refreshDashboard?.call();
+      _loadHintState();
+    }
     setState(() => _currentIndex = i);
     _pageController.animateToPage(
       i,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 260),
       curve: Curves.easeInOut,
     );
   }
 
   void _onPageChanged(int i) {
-    if (i == 0 && _currentIndex != 0) _refreshDashboard?.call();
+    if (i == 0 && _currentIndex != 0) {
+      _refreshDashboard?.call();
+      _loadHintState();
+    }
     setState(() => _currentIndex = i);
   }
 
@@ -258,75 +175,98 @@ class _MainNavigatorState extends State<MainNavigator> {
   Widget build(BuildContext context) {
     return Scaffold(
       extendBody: true,
-      backgroundColor: const Color(0xFF0F1117),
+      backgroundColor: _bg,
       body: PageView(
         controller: _pageController,
         onPageChanged: _onPageChanged,
         children: [
-          DashboardPage(onRegisterRefresh: (fn) => _refreshDashboard = fn),
+          DashboardPage(
+            onRegisterRefresh: (fn) => _refreshDashboard = fn,
+            onNavigateToSettings: () => _onTabTap(1),
+          ),
           const SettingsPage(),
         ],
       ),
       bottomNavigationBar: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           child: Container(
-            height: 62,
+            height: 58,
             decoration: BoxDecoration(
               color: _card,
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(16),
               border: Border.all(color: _border),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withOpacity(0.3),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
             ),
             child: Row(
               children: List.generate(_navItems.length, (i) {
-                final item   = _navItems[i];
-                final active = _currentIndex == i;
+                final item      = _navItems[i];
+                final active    = _currentIndex == i;
+                final isHintTab = _showTabHint && i == 1;
+
+                final tabColumn = Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      active ? item.activeIcon : item.icon,
+                      color: active
+                          ? _accent
+                          : Colors.white.withOpacity(0.25),
+                      size: 18,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      item.label,
+                      style: TextStyle(
+                        color: active
+                            ? _accent
+                            : Colors.white.withOpacity(0.25),
+                        fontSize: 10,
+                        fontWeight: active
+                            ? FontWeight.w600
+                            : FontWeight.normal,
+                      ),
+                    ),
+                  ],
+                );
+
                 return Expanded(
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () => _onTabTap(i),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-                      decoration: active
-                          ? BoxDecoration(
-                              color: _accent.withOpacity(0.12),
-                              borderRadius: BorderRadius.circular(11),
-                            )
-                          : null,
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            active ? item.activeIcon : item.icon,
-                            color: active
-                                ? _accent
-                                : Colors.white.withOpacity(0.28),
-                            size: 19,
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            item.label,
-                            style: TextStyle(
-                              color: active
-                                  ? _accent
-                                  : Colors.white.withOpacity(0.28),
-                              fontSize: 10,
-                              fontWeight: active
-                                  ? FontWeight.w600
-                                  : FontWeight.normal,
+                    child: isHintTab
+                        ? AnimatedBuilder(
+                            animation: _pulseAnim,
+                            builder: (_, __) => Transform.scale(
+                              scale: 1.0 + _pulseAnim.value * 0.12,
+                              child: Container(
+                                margin: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: _accent.withOpacity(
+                                      0.06 + _pulseAnim.value * 0.14),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: _accent.withOpacity(
+                                        0.25 + _pulseAnim.value * 0.55),
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: tabColumn,
+                              ),
                             ),
+                          )
+                        : AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            margin: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 7),
+                            decoration: active
+                                ? BoxDecoration(
+                                    color: _accent.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(10),
+                                  )
+                                : null,
+                            child: tabColumn,
                           ),
-                        ],
-                      ),
-                    ),
                   ),
                 );
               }),

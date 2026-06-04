@@ -52,6 +52,7 @@
         <service
             android:name=".LockForegroundService"
             android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false"
             android:enabled="true"
             android:exported="false" />
 

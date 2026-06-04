@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../auth_grace.dart';
+import 'package:local_auth/local_auth.dart';
+
 import '../background_lock_service.dart';
+import '../rssi_distance.dart';
 import 'pairing.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -12,36 +15,61 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends State<SettingsPage> {
+class _SettingsPageState extends State<SettingsPage>
+    with SingleTickerProviderStateMixin {
   final TextEditingController _nameController = TextEditingController();
 
   String  _desktopPayloadMode = 'id_pin';
   bool    _saved              = false;
   bool?   _batteryOptDisabled;
+  bool    _showQrHint         = false;
+
+  late final AnimationController _pulseCtrl;
+  late final Animation<double>   _pulseAnim;
 
   // Auto-lock
+  // _threshold reste le seuil RSSI (dBm) envoyé au service natif ; l'UI le règle
+  // en mètres via RssiDistance pour rester intuitif.
   bool    _autoLockEnabled   = false;
   double  _threshold         = -65;
   bool    _autoUnlockEnabled = false;
+
+  // Délai de grâce (secondes) avant que le desktop verrouille une fois hors de portée.
+  // Transmis au desktop dans le beacon de présence (cf. DESKTOP_INTERACTIONS.md §Phase 3).
+  int     _delaySec          = 10;
+
+  // Bornes de distance du slider (mètres).
+  static const double _minDistance = 1.0;
+  static const double _maxDistance = 15.0;
+
+  // Bornes du délai de verrouillage (secondes).
+  static const double _minDelay = 0.0;
+  static const double _maxDelay = 60.0;
 
   // Pairing state
   String? _targetDeviceName;
   String? _targetDeviceAddress;
   String? _pairingIdentifier;
 
-  static const Color _accent  = Color(0xFF4067D0);
-  static const Color _bg      = Color(0xFF0F1117);
-  static const Color _border  = Color(0xFF232840);
+  static const Color _accent  = Color(0xFF4F7EFF);
+  static const Color _bg      = Color(0xFF0B0D14);
+  static const Color _border  = Color(0xFF1C2035);
 
   @override
   void initState() {
     super.initState();
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 380),
+    )..repeat(reverse: true);
+    _pulseAnim = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut);
     _loadPrefs();
     _refreshBatteryStatus();
   }
 
   @override
   void dispose() {
+    _pulseCtrl.dispose();
     _nameController.dispose();
     super.dispose();
   }
@@ -55,10 +83,14 @@ class _SettingsPageState extends State<SettingsPage> {
       _autoLockEnabled        = prefs.getBool('auto_lock_enabled') ?? false;
       final rawThreshold = prefs.get('auto_lock_threshold');
       _threshold = rawThreshold != null ? (rawThreshold as num).toDouble() : -65.0;
+      final rawDelay = prefs.get('auto_lock_delay');
+      _delaySec = rawDelay != null ? (rawDelay as num).toInt() : 10;
       _autoUnlockEnabled      = prefs.getBool('auto_unlock_enabled') ?? false;
       _targetDeviceName       = prefs.getString('target_device_name');
       _targetDeviceAddress    = prefs.getString('target_device_id');
       _pairingIdentifier      = prefs.getString('pairing_identifier');
+      final qrHintDone        = prefs.getBool('qr_hint_done') ?? false;
+      _showQrHint             = !qrHintDone && _pairingIdentifier == null;
     });
   }
 
@@ -97,11 +129,21 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  Future<void> _setThreshold(double value) async {
+  // value = distance en mètres → convertie en seuil RSSI pour le service natif.
+  Future<void> _setThreshold(double meters) async {
     final prefs = await SharedPreferences.getInstance();
-    final rounded = value.round();
-    await prefs.setInt('auto_lock_threshold', rounded);
-    setState(() => _threshold = value);
+    final rssi  = RssiDistance.rssiForDistance(meters);
+    await prefs.setInt('auto_lock_threshold', rssi);
+    setState(() => _threshold = rssi.toDouble());
+    if (_autoLockEnabled) await _syncService(prefs);
+  }
+
+  // Délai de grâce (secondes) avant verrouillage côté desktop.
+  Future<void> _setDelay(double seconds) async {
+    final prefs = await SharedPreferences.getInstance();
+    final s = seconds.round();
+    await prefs.setInt('auto_lock_delay', s);
+    setState(() => _delaySec = s);
     if (_autoLockEnabled) await _syncService(prefs);
   }
 
@@ -120,23 +162,32 @@ class _SettingsPageState extends State<SettingsPage> {
       targetAddress: addr,
       identifier: id,
       threshold: _threshold.round(),
+      delay: _delaySec,
       autoUnlock: _autoUnlockEnabled,
     );
   }
 
   Future<void> _openPairing() async {
-    if (!AuthGrace.withinGrace) {
-      bool ok = false;
-      try {
-        ok = await LocalAuthentication().authenticate(
-          localizedReason: 'Empreinte requise pour accéder à l\'appairage',
-          biometricOnly: true,
-        );
-      } catch (_) {}
-      if (!ok || !mounted) return;
-      AuthGrace.record();
-    }
     if (!mounted) return;
+
+    // Biométrie requise avant d'ouvrir l'écran d'appairage
+    try {
+      final auth = LocalAuthentication();
+      final ok = await auth.authenticate(
+        localizedReason: "Confirmez votre identité pour lancer l'appairage",
+        persistAcrossBackgrounding: true,
+        biometricOnly: false,
+      );
+      if (!ok || !mounted) return;
+    } catch (_) {
+      return;
+    }
+
+    if (_showQrHint) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('qr_hint_done', true);
+      if (mounted) setState(() => _showQrHint = false);
+    }
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const Pairing()),
@@ -314,31 +365,73 @@ class _SettingsPageState extends State<SettingsPage> {
                         Expanded(
                           child: GestureDetector(
                             onTap: _openPairing,
-                            child: Container(
-                              height: 42,
-                              decoration: BoxDecoration(
-                                color: _accent.withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                    color: _accent.withOpacity(0.3)),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(Icons.qr_code_scanner,
-                                      color: _accent, size: 16),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    paired ? "Ré-appairer" : "Appairer le PC",
-                                    style: TextStyle(
-                                      color: _accent,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
+                            child: _showQrHint
+                                ? AnimatedBuilder(
+                                    animation: _pulseAnim,
+                                    builder: (_, __) => Transform.scale(
+                                      scale: 1.0 + _pulseAnim.value * 0.08,
+                                      child: Container(
+                                      height: 42,
+                                      decoration: BoxDecoration(
+                                        color: _accent.withOpacity(
+                                            0.06 + _pulseAnim.value * 0.14),
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: _accent.withOpacity(
+                                              0.25 + _pulseAnim.value * 0.55),
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(Icons.qr_code_scanner,
+                                              color: _accent, size: 16),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            paired
+                                                ? "Ré-appairer"
+                                                : "Appairer le PC",
+                                            style: TextStyle(
+                                              color: _accent,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),   // Transform.scale
+                                )      // AnimatedBuilder
+                                : Container(
+                                    height: 42,
+                                    decoration: BoxDecoration(
+                                      color: _accent.withOpacity(0.1),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                          color: _accent.withOpacity(0.3)),
+                                    ),
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Icon(Icons.qr_code_scanner,
+                                            color: _accent, size: 16),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          paired
+                                              ? "Ré-appairer"
+                                              : "Appairer le PC",
+                                          style: TextStyle(
+                                            color: _accent,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ],
-                              ),
-                            ),
                           ),
                         ),
                         if (paired) ...[
@@ -395,7 +488,7 @@ class _SettingsPageState extends State<SettingsPage> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                "Verrouille le PC si le signal BLE faiblit",
+                                "Verrouille le PC quand le téléphone s'éloigne",
                                 style: TextStyle(
                                   color: Colors.white.withOpacity(0.3),
                                   fontSize: 11,
@@ -404,14 +497,12 @@ class _SettingsPageState extends State<SettingsPage> {
                             ],
                           ),
                         ),
-                        Switch(
+                        _MinSwitch(
                           value: _autoLockEnabled,
                           onChanged: (!paired || _targetDeviceAddress == null)
                               ? null
                               : _setAutoLock,
-                          activeColor: _accent,
-                          inactiveTrackColor: _border,
-                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          color: _accent,
                         ),
                       ],
                     ),
@@ -450,73 +541,154 @@ class _SettingsPageState extends State<SettingsPage> {
                       const Divider(color: Color(0xFF232840), height: 1),
                       const SizedBox(height: 16),
 
-                      // Threshold slider
-                      Row(
-                        children: [
-                          Text(
-                            "Seuil RSSI",
-                            style: TextStyle(
-                              color: Colors.white.withOpacity(0.55),
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
+                      // Distance slider — verrouille au-delà de cette distance
+                      Builder(builder: (context) {
+                        final distance = RssiDistance.fromRssi(_threshold.round())
+                            .clamp(_minDistance, _maxDistance);
+                        return Column(
+                          children: [
+                            Row(
+                              children: [
+                                Text(
+                                  "Distance de verrouillage",
+                                  style: TextStyle(
+                                    color: Colors.white.withOpacity(0.55),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: _accent.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                        color: _accent.withOpacity(0.25)),
+                                  ),
+                                  child: Text(
+                                    "~${distance.toStringAsFixed(1)} m",
+                                    style: TextStyle(
+                                      color: _accent,
+                                      fontSize: 12,
+                                      fontFamily: 'monospace',
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                          const Spacer(),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: _accent.withOpacity(0.1),
-                              borderRadius: BorderRadius.circular(8),
-                              border:
-                                  Border.all(color: _accent.withOpacity(0.25)),
-                            ),
-                            child: Text(
-                              "${_threshold.round()} dBm",
-                              style: TextStyle(
-                                color: _accent,
-                                fontSize: 12,
-                                fontFamily: 'monospace',
-                                fontWeight: FontWeight.w600,
+                            const SizedBox(height: 4),
+                            SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                activeTrackColor: _accent,
+                                inactiveTrackColor: _border,
+                                thumbColor: _accent,
+                                overlayColor: _accent.withOpacity(0.1),
+                                trackHeight: 3,
+                                thumbShape: const RoundSliderThumbShape(
+                                    enabledThumbRadius: 8),
+                              ),
+                              child: Slider(
+                                value: distance,
+                                min: _minDistance,
+                                max: _maxDistance,
+                                divisions: 28,
+                                onChanged: _setThreshold,
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          activeTrackColor: _accent,
-                          inactiveTrackColor: _border,
-                          thumbColor: _accent,
-                          overlayColor: _accent.withOpacity(0.1),
-                          trackHeight: 3,
-                          thumbShape:
-                              const RoundSliderThumbShape(enabledThumbRadius: 8),
-                        ),
-                        child: Slider(
-                          value: _threshold,
-                          min: -85,
-                          max: -40,
-                          divisions: 45,
-                          onChanged: _setThreshold,
-                        ),
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text("${_minDistance.toStringAsFixed(0)} m",
+                                    style: TextStyle(
+                                        color: Colors.white.withOpacity(0.2),
+                                        fontSize: 10)),
+                                Text("proche       loin",
+                                    style: TextStyle(
+                                        color: Colors.white.withOpacity(0.2),
+                                        fontSize: 10)),
+                                Text("${_maxDistance.toStringAsFixed(0)} m",
+                                    style: TextStyle(
+                                        color: Colors.white.withOpacity(0.2),
+                                        fontSize: 10)),
+                              ],
+                            ),
+                          ],
+                        );
+                      }),
+
+                      const SizedBox(height: 14),
+
+                      // Délai de grâce avant verrouillage (transmis au desktop)
+                      Column(
                         children: [
-                          Text("-85 dBm",
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.2),
-                                  fontSize: 10)),
-                          Text("loin       proche",
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.2),
-                                  fontSize: 10)),
-                          Text("-40 dBm",
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.2),
-                                  fontSize: 10)),
+                          Row(
+                            children: [
+                              Text(
+                                "Délai avant verrouillage",
+                                style: TextStyle(
+                                  color: Colors.white.withOpacity(0.55),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const Spacer(),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: _accent.withOpacity(0.1),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                      color: _accent.withOpacity(0.25)),
+                                ),
+                                child: Text(
+                                  _delaySec == 0 ? "immédiat" : "${_delaySec}s",
+                                  style: TextStyle(
+                                    color: _accent,
+                                    fontSize: 12,
+                                    fontFamily: 'monospace',
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              activeTrackColor: _accent,
+                              inactiveTrackColor: _border,
+                              thumbColor: _accent,
+                              overlayColor: _accent.withOpacity(0.1),
+                              trackHeight: 3,
+                              thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 8),
+                            ),
+                            child: Slider(
+                              value: _delaySec.toDouble()
+                                  .clamp(_minDelay, _maxDelay),
+                              min: _minDelay,
+                              max: _maxDelay,
+                              divisions: 12,
+                              onChanged: _setDelay,
+                            ),
+                          ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text("0 s",
+                                  style: TextStyle(
+                                      color: Colors.white.withOpacity(0.2),
+                                      fontSize: 10)),
+                              Text("${_maxDelay.toStringAsFixed(0)} s",
+                                  style: TextStyle(
+                                      color: Colors.white.withOpacity(0.2),
+                                      fontSize: 10)),
+                            ],
+                          ),
                         ],
                       ),
 
@@ -557,13 +729,10 @@ class _SettingsPageState extends State<SettingsPage> {
                               ],
                             ),
                           ),
-                          Switch(
+                          _MinSwitch(
                             value: _autoUnlockEnabled,
                             onChanged: _setAutoUnlock,
-                            activeColor: Colors.redAccent,
-                            inactiveTrackColor: _border,
-                            materialTapTargetSize:
-                                MaterialTapTargetSize.shrinkWrap,
+                            color: Colors.redAccent,
                           ),
                         ],
                       ),
@@ -919,13 +1088,11 @@ class _PayloadOption extends StatelessWidget {
         duration: const Duration(milliseconds: 200),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-          color: selected
-              ? _accent.withOpacity(0.07)
-              : Colors.black.withOpacity(0.15),
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color:
-                selected ? _accent.withOpacity(0.4) : const Color(0xFF232840),
+            color: selected ? _accent : const Color(0xFF1C2035),
+            width: selected ? 1.5 : 1.0,
           ),
         ),
         child: Row(
@@ -935,12 +1102,20 @@ class _PayloadOption extends StatelessWidget {
               width: 16, height: 16,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: selected ? _accent : Colors.transparent,
+                color: Colors.transparent,
                 border: Border.all(
-                    color: selected ? _accent : Colors.white30, width: 1.5),
+                    color: selected ? _accent : Colors.white24, width: 1.5),
               ),
               child: selected
-                  ? const Icon(Icons.circle, size: 8, color: Colors.white)
+                  ? Center(
+                      child: Container(
+                        width: 7, height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _accent,
+                        ),
+                      ),
+                    )
                   : null,
             ),
             const SizedBox(width: 12),
@@ -1000,6 +1175,41 @@ class _InfoRow extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+// Switch minimaliste : contour coloré + rond coloré, fond transparent
+class _MinSwitch extends StatelessWidget {
+  const _MinSwitch({
+    required this.value,
+    required this.onChanged,
+    required this.color,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Switch(
+      value: value,
+      onChanged: onChanged,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      thumbColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return Colors.white12;
+        return states.contains(WidgetState.selected)
+            ? color
+            : Colors.white38;
+      }),
+      trackColor: WidgetStateProperty.all(Colors.transparent),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return Colors.white12;
+        return states.contains(WidgetState.selected)
+            ? color
+            : Colors.white.withOpacity(0.15);
+      }),
     );
   }
 }

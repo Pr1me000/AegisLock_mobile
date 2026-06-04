@@ -36,3 +36,9 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // BiometricPrompt + CryptoObject for the Windows ECDSA challenge signing (spec §6).
+    // Already on the classpath transitively via local_auth; declared directly for clarity.
+    implementation("androidx.biometric:biometric:1.1.0")
+}

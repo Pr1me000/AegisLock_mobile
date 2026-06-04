@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_description">Verrouillez votre PC directement depuis l\'écran d\'accueil</string>
+    <string name="widget_description">Verrouillez ou déverrouillez votre PC depuis l\'écran d\'accueil</string>
 </resources>

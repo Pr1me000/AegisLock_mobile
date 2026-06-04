@@ -6,6 +6,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -42,11 +45,10 @@ class MainActivity : FlutterFragmentActivity() {
 						return@setMethodCallHandler
 					}
 
-					// Stop background BLE scan to free controller resources for GATT.
-					LockForegroundService.pauseScanForGatt()
-
+					// Scan pause/resume is handled inside EciesBleClient.performPhase1():
+					// only paused when GATT is actually needed (not for cached sessions).
+					// This avoids Android's 5-starts/30s scan rate-limit on rapid commands.
 					executor.execute {
-						Thread.sleep(100) // wait for scan to fully stop
 						try {
 							val bytes = client.buildEncryptedManufacturerData(
 								deviceAddress = deviceAddress,
@@ -55,14 +57,115 @@ class MainActivity : FlutterFragmentActivity() {
 								payload       = payload,
 								timeoutMs     = timeoutMs,
 							)
-							LockForegroundService.resumeScanAfterGatt(600)
 							runOnUiThread { result.success(bytes) }
 						} catch (t: Throwable) {
-							LockForegroundService.resumeScanAfterGatt(600)
 							runOnUiThread { result.error("ecies_failed", t.message ?: t.toString(), null) }
 						}
 					}
 				}
+				else -> result.notImplemented()
+			}
+		}
+
+		// ── Channel 1b: Windows ECDSA challenge signing (spec §6) ─────
+		// Persistent Keystore key + biometric-gated r||s(64) signature.
+		// BLE transport for nonce/signature/enrollment is deferred (UUIDs "à définir").
+		val signingChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "aegislock/signing")
+		val signingClient = WindowsSigningClient(applicationContext)
+
+		signingChannel.setMethodCallHandler { call, result ->
+			when (call.method) {
+				"isProvisioned" -> {
+					executor.execute {
+						try {
+							val ok = signingClient.isProvisioned()
+							runOnUiThread { result.success(ok) }
+						} catch (t: Throwable) {
+							runOnUiThread { result.error("signing_failed", t.message ?: t.toString(), null) }
+						}
+					}
+				}
+
+				"provision" -> {
+					executor.execute {
+						try {
+							val pub = signingClient.provisionSigningKey() // 65-byte SEC1 pubkey
+							runOnUiThread { result.success(pub) }
+						} catch (t: Throwable) {
+							runOnUiThread { result.error("provision_failed", t.message ?: t.toString(), null) }
+						}
+					}
+				}
+
+				"exportPublicKey" -> {
+					executor.execute {
+						try {
+							val pub = signingClient.exportPublicKey()
+							runOnUiThread { result.success(pub) }
+						} catch (t: Throwable) {
+							runOnUiThread { result.error("export_failed", t.message ?: t.toString(), null) }
+						}
+					}
+				}
+
+				"signChallenge" -> {
+					// Must run on the UI thread: BiometricPrompt requires it.
+					val nonce = call.argument<ByteArray>("nonce")
+					if (nonce == null || nonce.size != 32) {
+						result.error("bad_args", "nonce must be exactly 32 bytes", null)
+						return@setMethodCallHandler
+					}
+					if (!signingClient.isProvisioned()) {
+						result.error("not_provisioned", "Signing key not provisioned; call provision first", null)
+						return@setMethodCallHandler
+					}
+
+					val signature = try {
+						signingClient.prepareSignature()
+					} catch (t: Throwable) {
+						result.error("sign_failed", t.message ?: t.toString(), null)
+						return@setMethodCallHandler
+					}
+
+					// Guard against double-reply (success then error) across callbacks.
+					var replied = false
+					val prompt = BiometricPrompt(
+						this,
+						ContextCompat.getMainExecutor(this),
+						object : BiometricPrompt.AuthenticationCallback() {
+							override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+								if (replied) return
+								replied = true
+								try {
+									val sig = authResult.cryptoObject?.signature
+										?: throw IllegalStateException("No Signature in CryptoObject")
+									val rs = signingClient.completeSignature(sig, nonce) // r||s, 64 bytes
+									result.success(rs)
+								} catch (t: Throwable) {
+									result.error("sign_failed", t.message ?: t.toString(), null)
+								}
+							}
+
+							override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+								if (replied) return
+								replied = true
+								result.error("biometric_error", "$errorCode: $errString", null)
+							}
+
+							// onAuthenticationFailed: transient (e.g. wrong finger); prompt stays open.
+						},
+					)
+
+					val info = BiometricPrompt.PromptInfo.Builder()
+						.setTitle("Déverrouillage AegisLock")
+						.setSubtitle("Validez pour autoriser le déverrouillage")
+						.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+						.setNegativeButtonText("Annuler")
+						.build()
+
+					prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
+				}
+
 				else -> result.notImplemented()
 			}
 		}
@@ -77,6 +180,7 @@ class MainActivity : FlutterFragmentActivity() {
 					val targetAddress  = args["targetAddress"]  as? String ?: ""
 					val identifier     = args["identifier"]     as? String ?: ""
 					val threshold      = (args["threshold"] as? Number)?.toInt() ?: -70
+					val delay          = (args["delay"] as? Number)?.toInt() ?: 10
 					val autoUnlock     = args["autoUnlock"] as? Boolean ?: false
 
 					if (targetAddress.isBlank() || identifier.isBlank()) {
@@ -89,6 +193,7 @@ class MainActivity : FlutterFragmentActivity() {
 						.putString(LockForegroundService.EXTRA_TARGET,      targetAddress)
 						.putString(LockForegroundService.EXTRA_IDENTIFIER,  identifier)
 						.putInt   (LockForegroundService.EXTRA_THRESHOLD,   threshold)
+						.putInt   (LockForegroundService.EXTRA_DELAY,       delay)
 						.putBoolean(LockForegroundService.EXTRA_AUTO_UNLOCK, autoUnlock)
 						.apply()
 
@@ -97,6 +202,7 @@ class MainActivity : FlutterFragmentActivity() {
 						putExtra(LockForegroundService.EXTRA_TARGET,      targetAddress)
 						putExtra(LockForegroundService.EXTRA_IDENTIFIER,  identifier)
 						putExtra(LockForegroundService.EXTRA_THRESHOLD,   threshold)
+						putExtra(LockForegroundService.EXTRA_DELAY,       delay)
 						putExtra(LockForegroundService.EXTRA_AUTO_UNLOCK, autoUnlock)
 					}
 
@@ -128,6 +234,19 @@ class MainActivity : FlutterFragmentActivity() {
 						data = Uri.parse("package:$packageName")
 					}
 					startActivity(intent)
+					result.success(null)
+				}
+
+				// Le dashboard met en pause le beacon continu autour d'une commande
+				// manuelle (flutter_ble_peripheral) pour éviter un conflit d'advertising
+				// sur les appareils mono-radio. No-op si le service ne tourne pas.
+				"pauseBeacon" -> {
+					LockForegroundService.cancelPendingScanRestart()
+					LockForegroundService.pauseScanForGatt()
+					result.success(null)
+				}
+				"resumeBeacon" -> {
+					LockForegroundService.resumeScanAfterGatt(400)
 					result.success(null)
 				}
 

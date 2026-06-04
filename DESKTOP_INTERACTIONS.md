@@ -221,6 +221,61 @@ pour compatibilité avec des builds desktop non-standards.
 
 ---
 
+## Phase 3 — Beacon de présence & auto-lock (côté desktop)
+
+**Déclencheur** : l'utilisateur active l'auto-verrouillage dans l'app mobile.
+
+**Modules** : mobile `LockForegroundService.kt` (émission) ↔ desktop `src/ble/ble.py` (mesure + décision).
+
+> ⚠️ **Inversion de rôle.** L'auto-lock par distance est décidé **côté desktop**, pas
+> côté mobile. Le téléphone ne scanne plus le PC (le PC n'émet aucun beacon continu —
+> son serveur GATT 0fe8 cesse d'annoncer dès qu'un central se connecte). À la place,
+> **le téléphone émet un beacon de présence chiffré en continu** et le desktop, qui
+> scanne déjà (`ble.py`), mesure son RSSI et se verrouille seul quand le téléphone
+> s'éloigne.
+
+### Transport
+- Protocole : **BLE advertisement (non-connectable)**, identique à la Phase 2.
+- Service UUID annoncé : `bf27730d-860a-4e09-889c-2d8b6a9e0fe7`
+- `manufacturer_data` (ID `0xFFFF`) : `counter(4 BE) || AES-GCM(plaintext) || tag(16)`
+- Rafraîchi toutes les **~2 s** avec un **nouveau counter** (chaque battement passe
+  l'anti-replay → le desktop met à jour `last_seen` + RSSI à chaque réception).
+
+### Plaintext chiffré (le « heartbeat »)
+
+```
+ping|<rssi_threshold>|<delay_sec>
+```
+
+| Champ | Description | Exemple |
+|-------|-------------|---------|
+| `ping` | Marqueur de présence (préfixe fixe) | `ping` |
+| `rssi_threshold` | Seuil RSSI (dBm) configuré sur le téléphone (slider de distance) | `-65` |
+| `delay_sec` | Délai de grâce avant verrouillage une fois hors de portée | `10` |
+
+> Le seuil et le délai voyagent **dans le beacon** : aucun canal de config séparé.
+> Le desktop les applique dès réception ; il retombe sur `app.settings.rssi_threshold`
+> / `app.settings.lock_delay_sec` tant qu'aucun heartbeat n'a été reçu.
+
+### Décision côté desktop (`ble.py`)
+1. Déchiffre le beacon comme en Phase 2 (même clé, même anti-replay).
+2. Si le plaintext commence par `ping` → met à jour `last_seen = now`, RSSI (moyenne
+   glissante), `threshold`/`delay` — **n'exécute aucune commande**.
+3. Boucle de surveillance (gated par `app.settings.auto_lock`) : si le téléphone est
+   **hors de portée** (RSSI moyen < `threshold`) **ou absent** (aucun heartbeat depuis
+   ~4 s) pendant `delay_sec`, appelle `lock_computer()` une fois (debounce jusqu'au
+   retour en portée).
+
+### Cas d'erreur / notes
+| Cause | Comportement |
+|-------|--------------|
+| Auto-lock désactivé côté desktop (`app.settings.auto_lock = False`) | Aucun verrouillage auto, le heartbeat est ignoré |
+| Téléphone jamais vu (`last_seen == 0`) | Pas de verrouillage (évite un faux lock au démarrage) |
+| Session ECIES absente | Beacon non déchiffrable → ignoré (comme Phase 2) |
+| Calibration RSSI | Le seuil dBm est calibré côté téléphone (réception) ; côté desktop (réception du téléphone) il est approximatif — ajustable via le slider |
+
+---
+
 ## Séquence complète — premier usage
 
 ```
@@ -288,6 +343,55 @@ Phase 0 n'est rejouée que si le desktop a perdu `paired_device.json`
 
 ---
 
+## Windows — enrôlement & unlock (challenge-response ECDSA)
+
+**Déclencheur** : appairage d'un PC **Windows** (déverrouillage par signature).
+
+**Modules** : mobile `lib/screens/pairing.dart` (enrôlement),
+`lib/windows_unlock_service.dart` (unlock), `WindowsSigningClient.kt` (crypto) ↔
+desktop `pubkey_enroll_server.py` + service Windows. La crypto desktop est décrite
+dans `chiffrement_windows.md` / `cryptographie-mobile.md` (repo desktop) — ici on
+ne décrit que le **transport mobile**.
+
+> ⚠️ **L'appairage reste QR/PIN (Phase 0), identique à Linux.** L'enrôlement de la
+> pubKey s'**ajoute après** le PIN (le PIN sert de garde). Décision 2026-06-04.
+
+### Service GATT Windows (le PC est serveur, le téléphone client)
+
+| UUID | Rôle | Sens | Op | Taille |
+|------|------|------|----|--------|
+| `…0fe9` | Service Windows | — | — | — |
+| `…0fea` | Enrôlement pubKey | tel → PC | WRITE | 65 o |
+| `…0feb` | Nonce (challenge) | PC → tel | NOTIFY | 32 o |
+| `…0fec` | Signature | tel → PC | WRITE | 64 o (ok) / 0 o (refus) |
+
+Payloads **bruts** (l'UUID identifie le type, pas de header).
+
+### Enrôlement (après le PIN)
+1. Phase 0 normale (QR/PIN sur `…0fe0`).
+2. Le PC démarre le serveur `…0fe9` **après** le PIN (Windows uniquement).
+3. Le téléphone re-découvre les services ; si `…0fe9` est présent → c'est un PC
+   Windows → il provisionne (si besoin) sa paire ECDSA persistante
+   (`aegislock_signing`, Keystore) et **écrit la pubKey SEC1 65 o** sur `…0fea`.
+4. Persiste `target_os='windows'` + `windows_enrolled=true`. **Non bloquant** :
+   l'absence de `…0fe9` (PC Linux) ou un échec n'empêche pas l'appairage.
+
+### Unlock (challenge-response)
+1. Le téléphone connecte le PC, découvre `…0fe9`, subscribe `…0feb`.
+2. À l'écran de verrouillage, l'utilisateur déclenche l'unlock côté PC → le PC
+   NOTIFY un nonce **32 o** sur `…0feb`.
+3. Le téléphone signe `SHA-256(nonce)` sous biométrie (clé Keystore) → **`r‖s`
+   64 o** écrit sur `…0fec`. Refus/erreur biométrie → **write vide (0 o)**.
+4. Règles dures : **toujours répondre** (64 o ou 0 o) ; ne jamais réutiliser un
+   nonce (signer le plus récent en cas de rafale).
+
+> ⚠️ Caveat Android : après l'ajout du service `…0fe9` côté PC (post-PIN), le
+> cache GATT Android peut nécessiter une re-découverte ; le mobile boucle la
+> découverte ~3 s. Le transport *live* côté desktop (`…0feb/…0fec` via WinRT)
+> n'est pas encore implémenté → l'unlock n'est pas testable bout-en-bout.
+
+---
+
 ## UUIDs — référence rapide
 
 | UUID | Rôle | Phase |
@@ -296,3 +400,7 @@ Phase 0 n'est rejouée que si le desktop a perdu `paired_device.json`
 | `bf27730d-860a-4e09-889c-2d8b6a9e0fe0` | Caractéristique auth (Write+Notify) | 0 |
 | `bf27730d-860a-4e09-889c-2d8b6a9e0fe8` | Service ECIES | 1 |
 | `bf27730d-860a-4e09-889c-2d8b6a9e0fe1` | Caractéristique ECIES (Write+Notify) | 1 |
+| `bf27730d-860a-4e09-889c-2d8b6a9e0fe9` | Service Windows (unlock) | Windows |
+| `bf27730d-860a-4e09-889c-2d8b6a9e0fea` | Char enrôlement pubKey (Write) | Windows |
+| `bf27730d-860a-4e09-889c-2d8b6a9e0feb` | Char nonce (Notify) | Windows |
+| `bf27730d-860a-4e09-889c-2d8b6a9e0fec` | Char signature (Write) | Windows |

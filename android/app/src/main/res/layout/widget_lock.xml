@@ -1,17 +1,76 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout
+<LinearLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_lock_btn"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@drawable/widget_bg">
+    android:orientation="vertical"
+    android:background="@android:color/transparent"
+    android:padding="4dp">
 
-    <ImageView
-        android:layout_width="28dp"
-        android:layout_height="28dp"
-        android:layout_gravity="center"
-        android:src="@drawable/ic_lock"
-        android:scaleType="fitCenter"
-        android:contentDescription="@null" />
+    <!-- Lock button -->
+    <FrameLayout
+        android:id="@+id/widget_lock_btn"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginBottom="3dp"
+        android:background="@drawable/widget_btn_lock">
 
-</FrameLayout>
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:orientation="vertical"
+            android:gravity="center">
+
+            <ImageView
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:src="@drawable/ic_lock"
+                android:scaleType="fitCenter"
+                android:contentDescription="@null" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Verrouiller"
+                android:textSize="9sp"
+                android:textColor="#CCFFFFFF"
+                android:layout_marginTop="3dp" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Unlock button -->
+    <FrameLayout
+        android:id="@+id/widget_unlock_btn"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginTop="3dp"
+        android:background="@drawable/widget_btn_unlock">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:orientation="vertical"
+            android:gravity="center">
+
+            <ImageView
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:src="@drawable/ic_unlock"
+                android:scaleType="fitCenter"
+                android:contentDescription="@null" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Déverrouiller"
+                android:textSize="9sp"
+                android:textColor="#CCFFFFFF"
+                android:layout_marginTop="3dp" />
+        </LinearLayout>
+    </FrameLayout>
+
+</LinearLayout>

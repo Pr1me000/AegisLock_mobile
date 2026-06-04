@@ -2,25 +2,44 @@ import 'package:flutter/services.dart';
 
 /// Flutter wrapper for the Android [LockForegroundService].
 ///
-/// The service runs entirely in native Kotlin: it scans BLE, monitors RSSI,
-/// and sends an encrypted lock command when the target goes out of range.
-/// No Flutter engine is required — it keeps working when the screen is locked.
+/// The service runs entirely in native Kotlin: it continuously broadcasts an
+/// encrypted presence beacon (carrying the RSSI threshold + grace delay). The
+/// desktop measures that beacon's RSSI and locks itself when the phone goes out
+/// of range. No Flutter engine is required — it keeps working when the app is
+/// killed. See DESKTOP_INTERACTIONS.md §Phase 3.
 class BackgroundLockService {
   static const _channel = MethodChannel('aegislock/background');
 
-  /// Start (or update) the background lock service.
+  /// Start (or update) the presence-beacon service.
+  ///
+  /// [threshold] is the RSSI (dBm) below which the desktop considers the phone
+  /// out of range; [delay] is the grace period (seconds) before it locks.
   static Future<void> start({
     required String targetAddress,
     required String identifier,
     required int threshold,
+    int delay = 10,
     bool autoUnlock = false,
   }) async {
     await _channel.invokeMethod<void>('startAutoLockService', {
       'targetAddress': targetAddress,
       'identifier':    identifier,
       'threshold':     threshold,
+      'delay':         delay,
       'autoUnlock':    autoUnlock,
     });
+  }
+
+  /// Pause the continuous beacon while a one-shot manual command is advertised
+  /// (avoids a dual-advertiser conflict on single-radio devices). No-op if the
+  /// service is not running.
+  static Future<void> pauseBeacon() async {
+    try { await _channel.invokeMethod<void>('pauseBeacon'); } catch (_) {}
+  }
+
+  /// Resume the continuous beacon after a one-shot manual command.
+  static Future<void> resumeBeacon() async {
+    try { await _channel.invokeMethod<void>('resumeBeacon'); } catch (_) {}
   }
 
   /// Stop the background lock service.

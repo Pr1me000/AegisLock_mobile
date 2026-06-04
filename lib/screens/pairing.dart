@@ -6,6 +6,9 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../windows_ble.dart';
+import '../windows_signing_service.dart';
+
 const String _phase0ServiceUuid = "bf27730d-860a-4e09-889c-2d8b6a9e0fe7";
 const String _phase0CharUuid    = "bf27730d-860a-4e09-889c-2d8b6a9e0fe0";
 const String _aegisScanUuid     = "bf27730d-860a-4e09-889c-2d8b6a9e0fe7";
@@ -205,6 +208,14 @@ class _PairingState extends State<Pairing> {
       await prefs.setString('pairing_identifier', identifier);
       await prefs.setString('pairing_secret', pin);
 
+      // Windows : enrôler la pubKey ECDSA APRÈS le PIN. Le serveur d'enrôlement
+      // (…0fe9/…0fea) n'est démarré côté PC qu'après le PIN, et uniquement sur
+      // Windows. Non bloquant : un PC Linux n'expose pas ce service → on saute.
+      if (mounted) setState(() => _step = _Step.enrolling);
+      final bool isWindows = await _enrollWindowsPubKey(device);
+      await prefs.setString('target_os', isWindows ? 'windows' : 'linux');
+      await prefs.setBool('windows_enrolled', isWindows);
+
       if (mounted) setState(() => _step = _Step.success);
       await Future.delayed(const Duration(milliseconds: 1000));
       if (mounted) Navigator.of(context).pop();
@@ -232,6 +243,35 @@ class _PairingState extends State<Pairing> {
     } finally {
       subscription?.cancel();
       try { await device?.disconnect(); } catch (_) {}
+    }
+  }
+
+  /// Enrôle la pubKey ECDSA du téléphone sur le PC s'il s'agit d'un PC **Windows**
+  /// (détecté par la présence du service GATT `…0fe9`). Réutilise la connexion de
+  /// l'appairage. Retourne `true` si le PC est Windows et la pubKey a été écrite.
+  ///
+  /// Non bloquant : toute erreur (ou PC Linux) retourne `false` — l'appairage
+  /// QR/PIN a déjà réussi et ne doit pas échouer. Miroir de `_on_pubkey_enroll_error`
+  /// côté desktop. Voir DESKTOP_INTERACTIONS.md §Windows.
+  Future<bool> _enrollWindowsPubKey(BluetoothDevice device) async {
+    try {
+      // Le serveur d'enrôlement démarre côté PC juste après le PIN : re-découvrir
+      // quelques secondes. Un PC Linux n'exposera jamais …0fe9 → on sort vite.
+      BluetoothCharacteristic? enrollChar;
+      for (int attempt = 0; attempt < 4; attempt++) {
+        final services = await device.discoverServices();
+        enrollChar = WindowsBle.findChar(
+            services, WindowsBle.service, WindowsBle.charEnrollment);
+        if (enrollChar != null) break;
+        await Future.delayed(const Duration(milliseconds: 700));
+      }
+      if (enrollChar == null) return false; // PC Linux ou service indisponible
+
+      final pubKey = await WindowsSigningService.provision(); // 65 o, sans biométrie
+      await enrollChar.write(pubKey, withoutResponse: false);
+      return true;
+    } catch (_) {
+      return false; // best-effort, ne bloque jamais l'appairage
     }
   }
 
@@ -420,7 +460,7 @@ class _PairingState extends State<Pairing> {
 
 // ── Step enum ──────────────────────────────────────────────────────────────
 
-enum _Step { scan, connecting, discovering, pairing, success }
+enum _Step { scan, connecting, discovering, pairing, enrolling, success }
 
 // ── Loading view ───────────────────────────────────────────────────────────
 
@@ -434,6 +474,7 @@ class _LoadingView extends StatelessWidget {
     (icon: Icons.bluetooth_searching,  label: 'Connexion'),
     (icon: Icons.manage_search_outlined, label: 'Découverte'),
     (icon: Icons.lock_person_outlined, label: 'Appairage'),
+    (icon: Icons.vpn_key_outlined,     label: 'Clé'),
     (icon: Icons.check_circle_outline, label: 'Succès'),
   ];
 
@@ -441,7 +482,8 @@ class _LoadingView extends StatelessWidget {
     _Step.connecting  => 0,
     _Step.discovering => 1,
     _Step.pairing     => 2,
-    _Step.success     => 3,
+    _Step.enrolling   => 3,
+    _Step.success     => 4,
     _Step.scan        => 0,
   };
 

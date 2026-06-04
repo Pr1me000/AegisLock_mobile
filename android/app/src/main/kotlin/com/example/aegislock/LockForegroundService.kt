@@ -14,10 +14,6 @@ import android.bluetooth.le.AdvertisingSet
 import android.bluetooth.le.AdvertisingSetCallback
 import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.BluetoothLeAdvertiser
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -34,9 +30,22 @@ import androidx.core.app.NotificationCompat
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Service de fond AegisLock — **émetteur du beacon de présence** (Phase 3).
+ *
+ * Contrairement à l'ancienne implémentation (qui scannait le PC pour décider du
+ * verrouillage), l'auto-lock par distance est désormais décidé **côté desktop**.
+ * Le PC n'émet aucun beacon continu (son serveur GATT 0fe8 cesse d'annoncer dès
+ * qu'un central se connecte), donc le téléphone ne peut pas le scanner de façon
+ * fiable. À la place, ce service **émet en continu un beacon chiffré** que le
+ * desktop (déjà en scan) mesure pour décider du verrouillage.
+ *
+ * Voir DESKTOP_INTERACTIONS.md §Phase 3.
+ *
+ * Tourne sans Flutter engine : aucune dépendance vers du code Dart.
+ */
 class LockForegroundService : Service() {
 
     companion object {
@@ -44,13 +53,15 @@ class LockForegroundService : Service() {
         private const val CHANNEL_ID = "aegislock_bg"
         private const val NOTIF_ID   = 1001
 
-        const val ACTION_START    = "com.example.aegislock.START_BG"
-        const val ACTION_STOP     = "com.example.aegislock.STOP_BG"
-        const val ACTION_LOCK_NOW = "com.example.aegislock.LOCK_NOW"
+        const val ACTION_START      = "com.example.aegislock.START_BG"
+        const val ACTION_STOP       = "com.example.aegislock.STOP_BG"
+        const val ACTION_LOCK_NOW   = "com.example.aegislock.LOCK_NOW"
+        const val ACTION_UNLOCK_NOW = "com.example.aegislock.UNLOCK_NOW"
 
         const val EXTRA_TARGET        = "target_device_id"
         const val EXTRA_IDENTIFIER    = "pairing_identifier"
         const val EXTRA_THRESHOLD     = "threshold"
+        const val EXTRA_DELAY         = "delay_sec"
         const val EXTRA_AUTO_UNLOCK   = "auto_unlock_enabled"
 
         const val BG_PREFS    = "aegislock_bg"
@@ -58,30 +69,31 @@ class LockForegroundService : Service() {
 
         private val AEGIS_UUID = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe7")
 
-        // If target device hasn't appeared for this long → assume out of range.
-        private const val ABSENCE_TIMEOUT_MS = 8_000L
+        // Rafraîchissement du beacon : nouveau counter à chaque battement pour que le
+        // desktop l'accepte (anti-replay) et rafraîchisse last_seen + RSSI.
+        private const val BEACON_INTERVAL_MS = 2_000L
 
-        // How often to poll for device absence (independent of watchdog scan restart).
-        private const val ABSENCE_CHECK_INTERVAL_MS = 3_000L
-
-        // Watchdog: restart BLE scan every 4 minutes to prevent silent scan death.
+        // Watchdog : relance le beacon toutes les 4 min (anti mort silencieuse de la radio).
         private const val WATCHDOG_INTERVAL_MS = 4 * 60 * 1000L
 
-        // Auto-unlock: must be within this RSSI to trigger (≈1 m).
-        private const val AUTO_UNLOCK_RSSI_THRESHOLD = -50
-
-        // Minimum interval between auto-unlock sends (30 s debounce).
+        // Auto-unlock (déclenché au déverrouillage du téléphone) : debounce 30 s.
         private const val AUTO_UNLOCK_DEBOUNCE_MS = 30_000L
 
-        // Shared instance for in-process scan pause/resume (used by MainActivity ECIES handler).
         @Volatile private var _instance: LockForegroundService? = null
 
-        /** Stop the background BLE scan to free controller resources for a GATT connection. */
-        fun pauseScanForGatt() { _instance?.stopBleScan() }
+        /** Met en pause l'émission du beacon pour libérer la radio pour un GATT/one-shot. */
+        fun pauseScanForGatt() { _instance?.pauseBeacon() }
 
-        /** Restart the background BLE scan after a GATT connection is done. */
+        /** Reprend l'émission du beacon après un GATT/one-shot. */
         fun resumeScanAfterGatt(delayMs: Long = 600) {
-            _instance?.mainHandler?.postDelayed({ _instance?.startBleScan() }, delayMs)
+            val inst = _instance ?: return
+            inst.mainHandler.postDelayed(inst.beaconResumeRunnable, delayMs)
+        }
+
+        /** Annule toute reprise de beacon en attente (avant de lancer un nouveau GATT). */
+        fun cancelPendingScanRestart() {
+            val inst = _instance ?: return
+            inst.mainHandler.removeCallbacks(inst.beaconResumeRunnable)
         }
     }
 
@@ -89,55 +101,50 @@ class LockForegroundService : Service() {
     private var targetAddress: String?     = null
     private var pairingIdentifier: String? = null
     private var threshold: Int             = -70
+    private var delaySec: Int              = 10
     private var autoUnlockEnabled: Boolean = false
 
     // ── State ─────────────────────────────────────────────────────────
-    private val lockSent      = AtomicBoolean(false)
-    private val isLockPending = AtomicBoolean(false)
-    private val lastRssi      = AtomicInteger(-100)
-    private val isScanRunning = AtomicBoolean(false)
+    // beaconWanted : le beacon DOIT tourner (service démarré normalement). Survit aux
+    // pauses temporaires (GATT, commande one-shot) — utilisé par resumeBeacon().
+    @Volatile private var beaconWanted = false
+    private val beaconRunning  = AtomicBoolean(false)
+    private val beaconBuilding = AtomicBoolean(false)
 
-    // Last time the target was seen in range.
-    private val lastSeenInRangeMs   = AtomicLong(0L)
     // Last time auto-unlock was sent (debounce).
     private val lastAutoUnlockSentMs = AtomicLong(0L)
 
     private val executor    = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // Callbacks one-shot (commande lock/unlock manuelle/widget) — séparés du beacon.
     private var advertiseCallback: AdvertiseCallback? = null
-    // Holds AdvertisingSetCallback on API 26+; typed Any? to avoid compile issues on minSdk 24.
-    private var advertiseSetCallback: Any? = null
+    private var advertiseSetCallback: Any? = null  // AdvertisingSetCallback (API26+)
+    // Callbacks du beacon continu.
+    private var beaconSet: Any? = null             // AdvertisingSet (API26+) — handle de mise à jour
+    private var beaconSetCallback: Any? = null     // AdvertisingSetCallback (API26+)
+    private var beaconLegacyCallback: AdvertiseCallback? = null
+
     private var wakeLock: PowerManager.WakeLock? = null
 
-    // ── Absence checker (runs every ABSENCE_CHECK_INTERVAL_MS) ────────
-    // The watchdog only restarts the scan every 4 min; this gives fast lock-on-absence.
-    private val absenceCheckRunnable = object : Runnable {
+    // ── Runnables ─────────────────────────────────────────────────────
+    private val beaconResumeRunnable = Runnable { resumeBeacon() }
+
+    private val beaconRefreshRunnable = object : Runnable {
         override fun run() {
-            checkAbsence()
-            mainHandler.postDelayed(this, ABSENCE_CHECK_INTERVAL_MS)
+            refreshBeacon()
+            if (beaconRunning.get()) mainHandler.postDelayed(this, BEACON_INTERVAL_MS)
         }
     }
 
-    // ── Watchdog ──────────────────────────────────────────────────────
     private val watchdogRunnable = object : Runnable {
         override fun run() {
-            Log.d(TAG, "Watchdog: restarting BLE scan")
-            stopBleScan()
-            mainHandler.postDelayed({ startBleScan() }, 300)
+            Log.d(TAG, "Watchdog: relance du beacon")
+            if (beaconWanted) {
+                pauseBeacon()
+                mainHandler.postDelayed({ if (beaconWanted) startBeacon() }, 300)
+            }
             mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
-        }
-    }
-
-    private fun checkAbsence() {
-        val last = lastSeenInRangeMs.get()
-        if (last == 0L) return
-        val elapsed = SystemClock.elapsedRealtime() - last
-        if (elapsed > ABSENCE_TIMEOUT_MS && !lockSent.get() &&
-            isLockPending.compareAndSet(false, true)) {
-            lockSent.set(true)
-            Log.d(TAG, "Absence: device not seen for ${elapsed}ms — sending lock")
-            sendCommand("lock")
         }
     }
 
@@ -146,19 +153,15 @@ class LockForegroundService : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    Log.d(TAG, "Screen OFF — acquiring wake lock + restarting scan")
+                    Log.d(TAG, "Screen OFF — acquiring wake lock")
                     acquireWakeLock()
-                    stopBleScan()
-                    mainHandler.postDelayed({ startBleScan() }, 600)
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     Log.d(TAG, "Screen ON — releasing wake lock")
                     releaseWakeLock()
-                    stopBleScan()
-                    mainHandler.postDelayed({ startBleScan() }, 400)
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    // Fired when the user dismisses the lock screen (fingerprint / PIN).
+                    // Déclenché quand l'utilisateur déverrouille le téléphone (empreinte / PIN).
                     if (!autoUnlockEnabled) return
                     val now      = SystemClock.elapsedRealtime()
                     val lastSent = lastAutoUnlockSentMs.get()
@@ -171,29 +174,6 @@ class LockForegroundService : Service() {
                     sendCommand("unlock")
                 }
             }
-        }
-    }
-
-    // ── BLE scan ──────────────────────────────────────────────────────
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (result.device?.address != targetAddress) return
-            handleRssi(result.rssi)
-        }
-        override fun onBatchScanResults(results: MutableList<ScanResult>) {
-            results.lastOrNull { it.device?.address == targetAddress }
-                   ?.let { handleRssi(it.rssi) }
-        }
-        override fun onScanFailed(errorCode: Int) {
-            isScanRunning.set(false) // release the flag so the retry can start
-            // errorCode 2 = FEATURE_UNSUPPORTED, 6 = APPLICATION_REGISTRATION_FAILED (scan rate limit).
-            // Rate-limit resets after 30 s; retrying in 5 s just fails again immediately.
-            val delayMs = when (errorCode) {
-                2, 6 -> 30_000L
-                else -> 5_000L
-            }
-            Log.e(TAG, "BLE scan failed errorCode=$errorCode — retrying in ${delayMs / 1000}s")
-            mainHandler.postDelayed({ startBleScan() }, delayMs)
         }
     }
 
@@ -224,13 +204,14 @@ class LockForegroundService : Service() {
             }
             ACTION_LOCK_NOW -> {
                 Log.d(TAG, "Widget lock_now triggered")
-                // Reload credentials from prefs in case service was restarted.
-                val bgPrefs = getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE)
-                if (targetAddress.isNullOrBlank()) {
-                    targetAddress     = bgPrefs.getString(EXTRA_TARGET, null)
-                    pairingIdentifier = bgPrefs.getString(EXTRA_IDENTIFIER, null)
-                }
+                loadTargetIfMissing()
                 sendCommand("lock")
+                return START_NOT_STICKY
+            }
+            ACTION_UNLOCK_NOW -> {
+                Log.d(TAG, "Widget unlock_now triggered")
+                loadTargetIfMissing()
+                sendCommand("unlock")
                 return START_NOT_STICKY
             }
         }
@@ -239,6 +220,7 @@ class LockForegroundService : Service() {
         targetAddress     = intent?.getStringExtra(EXTRA_TARGET)      ?: bgPrefs.getString(EXTRA_TARGET, null)
         pairingIdentifier = intent?.getStringExtra(EXTRA_IDENTIFIER)  ?: bgPrefs.getString(EXTRA_IDENTIFIER, null)
         threshold         = intent?.getIntExtra(EXTRA_THRESHOLD, -70) ?: bgPrefs.getInt(EXTRA_THRESHOLD, -70)
+        delaySec          = intent?.getIntExtra(EXTRA_DELAY, 10)      ?: bgPrefs.getInt(EXTRA_DELAY, 10)
         autoUnlockEnabled = intent?.getBooleanExtra(EXTRA_AUTO_UNLOCK, false)
                             ?: bgPrefs.getBoolean(EXTRA_AUTO_UNLOCK, false)
 
@@ -246,18 +228,19 @@ class LockForegroundService : Service() {
             .putString (EXTRA_TARGET,      targetAddress)
             .putString (EXTRA_IDENTIFIER,  pairingIdentifier)
             .putInt    (EXTRA_THRESHOLD,   threshold)
+            .putInt    (EXTRA_DELAY,       delaySec)
             .putBoolean(EXTRA_AUTO_UNLOCK, autoUnlockEnabled)
             .putBoolean(KEY_ENABLED,       true)
             .apply()
 
         Log.d(TAG, "onStartCommand target=$targetAddress id=$pairingIdentifier " +
-                   "threshold=$threshold autoUnlock=$autoUnlockEnabled")
+                   "threshold=$threshold delay=${delaySec}s autoUnlock=$autoUnlockEnabled")
 
-        lockSent.set(false)
-        isLockPending.set(false)
-        lastSeenInRangeMs.set(SystemClock.elapsedRealtime())
+        // Fresh service lifecycle → drop any stale cached ECIES key so the first beacon
+        // re-runs Phase 1 (covers a PC-side app restart that invalidated its session key).
+        EciesBleClient.invalidateSession()
 
-        startForeground(NOTIF_ID, buildNotification("Surveillance BLE active"))
+        startForeground(NOTIF_ID, buildNotification("Émission du beacon de présence"))
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!pm.isInteractive) {
@@ -265,114 +248,227 @@ class LockForegroundService : Service() {
             acquireWakeLock()
         }
 
-        startBleScan()
+        beaconWanted = true
+        startBeacon()
 
         mainHandler.removeCallbacks(watchdogRunnable)
         mainHandler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
 
-        mainHandler.removeCallbacks(absenceCheckRunnable)
-        mainHandler.postDelayed(absenceCheckRunnable, ABSENCE_CHECK_INTERVAL_MS)
-
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // stopWithTask=false keeps the service alive after the app is swiped away from recents.
+        Log.d(TAG, "onTaskRemoved — service continues in background")
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         Log.d(TAG, "onDestroy")
         _instance = null
+        beaconWanted = false
         mainHandler.removeCallbacks(watchdogRunnable)
-        mainHandler.removeCallbacks(absenceCheckRunnable)
+        stopBeacon()
         unregisterReceiver(screenReceiver)
         releaseWakeLock()
-        stopBleScan()
         executor.shutdownNow()
         super.onDestroy()
     }
 
-    // ── RSSI logic ────────────────────────────────────────────────────
+    private fun loadTargetIfMissing() {
+        if (!targetAddress.isNullOrBlank()) return
+        val bgPrefs = getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE)
+        targetAddress     = bgPrefs.getString(EXTRA_TARGET, null)
+        pairingIdentifier = bgPrefs.getString(EXTRA_IDENTIFIER, null)
+    }
 
-    private fun handleRssi(rssi: Int) {
-        lastRssi.set(rssi)
+    // ── Beacon de présence (Phase 3) ──────────────────────────────────
 
-        if (rssi >= threshold) {
-            lastSeenInRangeMs.set(SystemClock.elapsedRealtime())
-            if (lockSent.compareAndSet(true, false)) {
-                isLockPending.set(false)
-                Log.d(TAG, "Device back in range (rssi=$rssi) — trigger reset")
-                updateNotification("Surveillance BLE active")
+    private fun bleAdvertiser(): BluetoothLeAdvertiser? =
+        (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
+            ?.adapter?.bluetoothLeAdvertiser
+
+    private fun startBeacon() {
+        if (targetAddress.isNullOrBlank() || pairingIdentifier.isNullOrBlank()) {
+            Log.w(TAG, "startBeacon: cible/identifiant manquant")
+            return
+        }
+        if (EciesBleClient.gattActive.get()) {
+            Log.d(TAG, "startBeacon: GATT en cours — différé")
+            return
+        }
+        if (!beaconRunning.compareAndSet(false, true)) return
+        mainHandler.removeCallbacks(beaconRefreshRunnable)
+        mainHandler.post(beaconRefreshRunnable)
+        Log.d(TAG, "Beacon de présence démarré")
+    }
+
+    private fun stopBeacon() {
+        beaconRunning.set(false)
+        mainHandler.removeCallbacks(beaconRefreshRunnable)
+        mainHandler.removeCallbacks(beaconResumeRunnable)
+        stopBeaconAdvertising()
+    }
+
+    /** Pause temporaire (GATT/one-shot). beaconWanted reste vrai → resumeBeacon() relancera. */
+    private fun pauseBeacon() {
+        mainHandler.removeCallbacks(beaconRefreshRunnable)
+        beaconRunning.set(false)
+        stopBeaconAdvertising()
+    }
+
+    private fun resumeBeacon() {
+        if (!beaconWanted) return
+        startBeacon()
+    }
+
+    private fun refreshBeacon() {
+        if (!beaconRunning.get()) return
+        if (EciesBleClient.gattActive.get()) return  // ne pas émettre pendant un GATT
+        if (!beaconBuilding.compareAndSet(false, true)) return
+        val addr = targetAddress
+        val id   = pairingIdentifier
+        if (addr.isNullOrBlank() || id.isNullOrBlank()) { beaconBuilding.set(false); return }
+        executor.execute {
+            try {
+                // Seuil + délai voyagent dans le beacon (cf. DESKTOP_INTERACTIONS.md §Phase 3).
+                val payload = "ping|$threshold|$delaySec"
+                val mfr = EciesBleClient(applicationContext)
+                    .buildEncryptedManufacturerData(
+                        deviceAddress = addr,
+                        identifier    = id,
+                        command       = "",
+                        payload       = payload,
+                    )
+                mainHandler.post { advertiseBeacon(mfr) }
+            } catch (e: Exception) {
+                Log.e(TAG, "refreshBeacon build failed: $e")
+            } finally {
+                beaconBuilding.set(false)
             }
-            return
-        }
-        if (!lockSent.get() && isLockPending.compareAndSet(false, true)) {
-            lockSent.set(true)
-            Log.d(TAG, "RSSI=$rssi < threshold=$threshold — scheduling lock")
-            sendCommand("lock")
         }
     }
 
-    // ── BLE scan ──────────────────────────────────────────────────────
-
     @SuppressLint("MissingPermission")
-    private fun startBleScan() {
-        if (!isScanRunning.compareAndSet(false, true)) {
-            Log.d(TAG, "startBleScan: already running — skipped")
+    private fun advertiseBeacon(mfr: ByteArray) {
+        if (!beaconRunning.get()) return
+        val advertiser = bleAdvertiser() ?: run {
+            Log.e(TAG, "advertiseBeacon: aucun LE advertiser")
             return
         }
-        val scanner = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
-            ?.adapter?.bluetoothLeScanner
-        if (scanner == null) {
-            isScanRunning.set(false)
-            Log.e(TAG, "bluetoothLeScanner null — retrying in 10 s")
-            mainHandler.postDelayed({ startBleScan() }, 10_000)
-            return
+        val data = AdvertiseData.Builder()
+            .addServiceUuid(ParcelUuid(AEGIS_UUID))
+            .addManufacturerData(0xFFFF, mfr)
+            .setIncludeDeviceName(false)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val existing = beaconSet as? AdvertisingSet
+            if (existing != null) {
+                try { existing.setAdvertisingData(data); return }
+                catch (e: Exception) { Log.w(TAG, "setAdvertisingData: $e"); beaconSet = null }
+            }
+            startBeaconSet(advertiser, data)
+        } else {
+            startBeaconLegacy(advertiser, data)
         }
-
-        val filter = ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(AEGIS_UUID))
-            .build()
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val scanMode = if (pm.isInteractive)
-            ScanSettings.SCAN_MODE_LOW_LATENCY
-        else
-            ScanSettings.SCAN_MODE_BALANCED
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(scanMode)
-            .build()
-
-        scanner.startScan(listOf(filter), settings, scanCallback)
-        Log.d(TAG, "BLE scan started (mode=${if (pm.isInteractive) "LOW_LATENCY" else "LOW_POWER"})")
     }
 
     @SuppressLint("MissingPermission")
-    private fun stopBleScan() {
-        isScanRunning.set(false)
+    private fun startBeaconSet(advertiser: BluetoothLeAdvertiser, data: AdvertiseData) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val params = AdvertisingSetParameters.Builder()
+            .setLegacyMode(false)
+            .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+            .setConnectable(false)
+            .build()
+
+        val cb = object : AdvertisingSetCallback() {
+            override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+                if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                    beaconSet = set
+                    Log.d(TAG, "Beacon advertising started (extended, txPower=$txPower)")
+                } else {
+                    Log.e(TAG, "Beacon advertising failed status=$status")
+                    beaconSet = null
+                }
+            }
+            override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
+                Log.d(TAG, "Beacon advertising set stopped")
+                beaconSet = null
+            }
+        }
+        beaconSetCallback = cb
         try {
-            (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
-                ?.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-        } catch (e: Exception) {
-            Log.w(TAG, "stopScan: $e")
+            // duration 0 + maxEvents 0 = émission continue (rafraîchie via setAdvertisingData).
+            advertiser.startAdvertisingSet(params, data, null, null, null, 0, 0, cb)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startAdvertisingSet (beacon) denied: ${e.message}")
+            beaconSetCallback = null
+            updateNotification("Permission Bluetooth manquante")
         }
     }
 
-    // ── Command ───────────────────────────────────────────────────────
+    @SuppressLint("MissingPermission")
+    private fun startBeaconLegacy(advertiser: BluetoothLeAdvertiser, data: AdvertiseData) {
+        beaconLegacyCallback?.let { try { advertiser.stopAdvertising(it) } catch (_: Exception) {} }
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(false)
+            .setTimeout(0)
+            .build()
+        val cb = object : AdvertiseCallback() {
+            override fun onStartFailure(errorCode: Int) {
+                Log.e(TAG, "Beacon legacy advertising failed errorCode=$errorCode")
+            }
+        }
+        beaconLegacyCallback = cb
+        try {
+            advertiser.startAdvertising(settings, data, cb)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startAdvertising (beacon legacy) denied: ${e.message}")
+            beaconLegacyCallback = null
+            updateNotification("Permission Bluetooth manquante")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBeaconAdvertising() {
+        val advertiser = bleAdvertiser() ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            (beaconSetCallback as? AdvertisingSetCallback)?.let {
+                try { advertiser.stopAdvertisingSet(it) } catch (e: Exception) { Log.w(TAG, "stopAdvertisingSet (beacon): $e") }
+            }
+            beaconSet = null
+            beaconSetCallback = null
+        } else {
+            beaconLegacyCallback?.let {
+                try { advertiser.stopAdvertising(it) } catch (e: Exception) { Log.w(TAG, "stopAdvertising (beacon): $e") }
+            }
+            beaconLegacyCallback = null
+        }
+    }
+
+    // ── Commande one-shot (widget LOCK_NOW/UNLOCK_NOW, auto-unlock USER_PRESENT) ──
 
     private fun sendCommand(command: String) {
         val addr = targetAddress
         val id   = pairingIdentifier
         if (addr.isNullOrBlank() || id.isNullOrBlank()) {
             Log.w(TAG, "sendCommand($command): missing target or identifier")
-            if (command == "lock") { isLockPending.set(false); lockSent.set(false) }
             return
         }
 
         updateNotification(if (command == "lock") "Envoi du verrou au PC…" else "Déverrouillage en cours…")
 
-        // Stop BLE scan to free controller resources for the GATT connection.
-        mainHandler.post { stopBleScan() }
+        // Pause du beacon continu le temps d'émettre la commande (mono-radio).
+        cancelPendingScanRestart()
+        mainHandler.post { pauseBeacon() }
 
         executor.execute {
-            Thread.sleep(100) // wait for scan to fully stop before opening GATT
+            Thread.sleep(100) // laisse le beacon s'arrêter avant le GATT/advertise
             try {
                 Log.d(TAG, "Building encrypted payload for '$command'")
                 val mfrData = EciesBleClient(applicationContext)
@@ -385,29 +481,23 @@ class LockForegroundService : Service() {
                 mainHandler.post { advertise(mfrData, command) }
             } catch (e: Exception) {
                 Log.e(TAG, "sendCommand ECIES failed: $e")
-                if (command == "lock") {
-                    isLockPending.set(false)
-                    lockSent.set(false)
-                    updateNotification("Échec verrou — réessai au prochain signal")
-                }
+                updateNotification("Échec — réessai au prochain signal")
             } finally {
-                // Restart scan ~600 ms after command (give advertiser time to start first).
-                mainHandler.postDelayed({ startBleScan() }, 600)
+                // Reprise du beacon après la fenêtre d'advertising one-shot (~2 s).
+                mainHandler.postDelayed(beaconResumeRunnable, 2_400)
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun advertise(mfrData: ByteArray, command: String) {
-        val advertiser = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)
-            ?.adapter?.bluetoothLeAdvertiser
+        val advertiser = bleAdvertiser()
         if (advertiser == null) {
             Log.e(TAG, "No LE advertiser")
-            if (command == "lock") { isLockPending.set(false); lockSent.set(false) }
             return
         }
 
-        // Stop any lingering advertisement before starting a new one.
+        // Stop any lingering one-shot advertisement before starting a new one.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val prevSetCb = advertiseSetCallback as? AdvertisingSetCallback
             if (prevSetCb != null) {
@@ -467,20 +557,24 @@ class LockForegroundService : Service() {
                 } else {
                     Log.e(TAG, "Extended advertising failed status=$status")
                     advertiseSetCallback = null
-                    if (command == "lock") { isLockPending.set(false); lockSent.set(false) }
                     updateNotification("Échec publicité BLE ($status)")
                 }
             }
             override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
                 Log.d(TAG, "'$command' advertising set stopped")
                 advertiseSetCallback = null
-                updateNotification("Surveillance BLE active")
-                if (command == "lock") isLockPending.set(false)
+                updateNotification("Émission du beacon de présence")
             }
         }
         advertiseSetCallback = cb
         // duration in units of 10ms; 200 = 2000ms auto-stop
-        advertiser.startAdvertisingSet(params, data, null, null, null, 0, 200, cb)
+        try {
+            advertiser.startAdvertisingSet(params, data, null, null, null, 0, 200, cb)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startAdvertisingSet denied: ${e.message}")
+            advertiseSetCallback = null
+            updateNotification("Permission Bluetooth manquante")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -498,17 +592,21 @@ class LockForegroundService : Service() {
                 Log.d(TAG, "'$command' advertisement started (legacy)")
                 updateNotification(if (command == "lock") "Verrou envoyé" else "PC déverrouillé")
                 mainHandler.postDelayed({
-                    updateNotification("Surveillance BLE active")
-                    if (command == "lock") isLockPending.set(false)
+                    updateNotification("Émission du beacon de présence")
                 }, 2_500)
             }
             override fun onStartFailure(errorCode: Int) {
                 Log.e(TAG, "Legacy advertisement failed errorCode=$errorCode")
-                if (command == "lock") { isLockPending.set(false); lockSent.set(false) }
                 updateNotification("Échec publicité BLE ($errorCode)")
             }
         }
-        advertiser.startAdvertising(settings, data, advertiseCallback)
+        try {
+            advertiser.startAdvertising(settings, data, advertiseCallback)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startAdvertising denied: ${e.message}")
+            advertiseCallback = null
+            updateNotification("Permission Bluetooth manquante")
+        }
     }
 
     // ── Wake lock ─────────────────────────────────────────────────────
@@ -518,7 +616,7 @@ class LockForegroundService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
-            "AegisLock::BgScanWakeLock",
+            "AegisLock::BgBeaconWakeLock",
         ).also {
             it.acquire()
             Log.d(TAG, "Wake lock acquired (indefinite)")
@@ -542,10 +640,11 @@ class LockForegroundService : Service() {
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "AegisLock Surveillance",
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_MIN,
             ).apply {
                 description = "Verrouillage automatique BLE"
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(ch)
         }

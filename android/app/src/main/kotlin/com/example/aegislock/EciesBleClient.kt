@@ -28,8 +28,10 @@ import java.security.spec.ECParameterSpec
 import java.security.spec.ECPublicKeySpec
 import java.util.Locale
 import java.util.UUID
+import android.os.SystemClock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -58,8 +60,45 @@ class EciesBleClient(private val context: Context) {
         val GATT_CHAR_UUID: UUID    = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe1")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        // One command per session (as per spec: zeroize aes_key then redo Phase 1)
-        private const val INITIAL_COUNTER = 0
+        // Only one GATT key-exchange at a time: concurrent opens to the same device → status=147.
+        private val gattSemaphore = java.util.concurrent.Semaphore(1)
+        // Exposed so the service can skip scan restarts while GATT is in progress.
+        val gattActive = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        // ── Cached ECIES session (perf) ───────────────────────────────────
+        // The desktop keeps its derived aes_key alive for the whole app lifetime and
+        // accepts any strictly-increasing counter (ecies_server.py / ble.py). So we run
+        // Phase 1 (the slow GATT handshake) ONCE, cache the key, and afterwards every
+        // command is just an AES-GCM advertisement with an incrementing counter — no GATT.
+        // This is exactly the spec's intent: Phase 1 = per session, Phase 2 = per command.
+        private val sessionLock = Any()
+        @Volatile private var session: EciesSession? = null
+
+        // The PC's session key is in-memory only: if its app restarts, our cached key goes
+        // stale and advertisements are silently dropped. Re-running Phase 1 past this age
+        // bounds that staleness window. Tune to taste.
+        private const val SESSION_TTL_MS = 5 * 60 * 1000L
+
+        /**
+         * Drop the cached key so the next command re-runs Phase 1. Call when the pairing
+         * changes or the service (re)starts, so a PC-side restart self-heals.
+         */
+        fun invalidateSession() {
+            synchronized(sessionLock) {
+                session?.aesKey?.fill(0)
+                session = null
+            }
+        }
+    }
+
+    /** A live ECIES session: derived key + the strictly-monotonic Phase 2 counter. */
+    private class EciesSession(
+        val deviceAddress: String,
+        val token: ByteArray,
+        val aesKey: ByteArray,
+        val createdAtMs: Long,
+    ) {
+        val counter = AtomicInteger(0)
     }
 
     fun buildEncryptedManufacturerData(
@@ -69,69 +108,124 @@ class EciesBleClient(private val context: Context) {
         payload: String? = null,
         timeoutMs: Long = 12_000L,
     ): ByteArray {
+        gattSemaphore.acquire()
+        gattActive.set(true)
+        try {
+        return buildEncryptedManufacturerDataLocked(deviceAddress, identifier, command, payload, timeoutMs)
+        } finally {
+            gattActive.set(false)
+            gattSemaphore.release()
+        }
+    }
+
+    private fun buildEncryptedManufacturerDataLocked(
+        deviceAddress: String,
+        identifier: String,
+        command: String,
+        payload: String? = null,
+        timeoutMs: Long = 12_000L,
+    ): ByteArray {
         val token = sha256(identifier.toByteArray(Charsets.UTF_8))
+
+        // Fast path on a warm session: no GATT, just AES-GCM with the next counter.
+        val sess = obtainSession(deviceAddress, token, timeoutMs)
+
+        // Strictly-monotonic per session — required for anti-replay AND to never reuse a
+        // (key, nonce) pair. A fresh session restarts at 1 safely because its key is new.
+        val counter = sess.counter.incrementAndGet()
+        val counterBytes = uint32be(counter)
+        val iv = counterBytes + ByteArray(8) { 0 }
+
+        val plaintext = if (payload != null) {
+            payload.toByteArray(Charsets.UTF_8)
+        } else {
+            val normalized = command.lowercase(Locale.ROOT)
+            when (normalized) {
+                "lock" -> "lock"
+                "unlock" -> "unlock"
+                else -> throw IllegalArgumentException("Unsupported command: $command")
+            }.toByteArray(Charsets.UTF_8)
+        }
+
+        // aesKey belongs to the live session — zeroized on invalidateSession(), not here.
+        val cipherAndTag = aes256GcmEncrypt(key = sess.aesKey, iv = iv, plaintext = plaintext)
+        return counterBytes + cipherAndTag
+    }
+
+    /** Return a warm cached session, or run Phase 1 (slow GATT handshake) to build one. */
+    private fun obtainSession(deviceAddress: String, token: ByteArray, timeoutMs: Long): EciesSession {
+        val now = SystemClock.elapsedRealtime()
+        val cached = synchronized(sessionLock) { session }
+        if (cached != null &&
+            cached.deviceAddress == deviceAddress &&
+            cached.token.contentEquals(token) &&
+            now - cached.createdAtMs < SESSION_TTL_MS
+        ) {
+            Log.d(TAG, "Reusing cached ECIES session (counter=${cached.counter.get()}) — skipping GATT")
+            return cached
+        }
+
+        val fresh = performPhase1(deviceAddress, token, timeoutMs)
+        synchronized(sessionLock) {
+            session?.let { if (it !== fresh) it.aesKey.fill(0) }
+            session = fresh
+        }
+        return fresh
+    }
+
+    /** Phase 1: ephemeral ECDH over GATT → derive and cache the session aes_key. */
+    private fun performPhase1(deviceAddress: String, token: ByteArray, timeoutMs: Long): EciesSession {
+        // Pause background scan: GATT + active scan = radio contention on single-radio devices.
+        // Only done here (not for cached sessions) to avoid Android's 5-starts/30s scan rate-limit.
+        LockForegroundService.cancelPendingScanRestart()
+        LockForegroundService.pauseScanForGatt()
+        Thread.sleep(100) // let the OS process stopScan before opening GATT
+
         val keyPair = generateP256KeyPair()
         val pkPhone = encodeUncompressed(keyPair.public)
 
         // Retry once on transient GATT failures (e.g. Android error 133).
         var pkDev: ByteArray? = null
         var lastErr: Throwable? = null
-        for (attempt in 0 until 2) {
-            try {
-                pkDev = performGattKeyExchange(
-                    deviceAddress = deviceAddress,
-                    token = token,
-                    pkPhone = pkPhone,
-                    timeoutMs = timeoutMs,
-                )
-                break
-            } catch (e: Exception) {
-                lastErr = e
-                Log.w(TAG, "GATT attempt ${attempt + 1} failed: ${e.message}")
-                if (attempt == 0) Thread.sleep(300) // safeClose already freed the slot; 300ms is enough
-            }
-        }
-        val resolvedPkDev = pkDev ?: throw (lastErr ?: IllegalStateException("GATT key exchange failed"))
-
-        // Give the PC's BLE scanner time to resume after GATT connection teardown.
-        // BlueZ briefly pauses its scan duty cycle during link-layer cleanup; advertising
-        // too soon puts the first packets in that dead window and the PC misses them.
-        Thread.sleep(350)
-
-        val sharedSecret = ecdhP256(keyPair.private, resolvedPkDev)
         try {
-            val info = pkPhone + resolvedPkDev
-            val aesKey = hkdfSha256(ikm = sharedSecret, salt = token, info = info, length = 32)
-            try {
-                // Counter is strictly increasing within a session; with one command/session, first value is 1.
-                val counter = INITIAL_COUNTER + 1
-                val counterBytes = uint32be(counter)
-                val iv = counterBytes + ByteArray(8) { 0 }
-
-                val plaintext = if (payload != null) {
-                    payload.toByteArray(Charsets.UTF_8)
-                } else {
-                    val normalized = command.lowercase(Locale.ROOT)
-                    when (normalized) {
-                        "lock" -> "lock"
-                        "unlock" -> "unlock"
-                        else -> throw IllegalArgumentException("Unsupported command: $command")
-                    }.toByteArray(Charsets.UTF_8)
+            for (attempt in 0 until 2) {
+                try {
+                    pkDev = performGattKeyExchange(
+                        deviceAddress = deviceAddress,
+                        token = token,
+                        pkPhone = pkPhone,
+                        timeoutMs = timeoutMs,
+                    )
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    Log.w(TAG, "GATT attempt ${attempt + 1} failed: ${e.message}")
+                    if (attempt == 0) Thread.sleep(300) // safeClose already freed the slot; 300ms is enough
                 }
-
-                val cipherAndTag = aes256GcmEncrypt(
-                    key = aesKey,
-                    iv = iv,
-                    plaintext = plaintext,
-                )
-
-                return counterBytes + cipherAndTag
-            } finally {
-                zeroize(aesKey)
             }
-        } finally {
-            zeroize(sharedSecret)
-            // best-effort: let keyPair / private key go out of scope; never persisted.
+            val resolvedPkDev = pkDev ?: throw (lastErr ?: IllegalStateException("GATT key exchange failed"))
+
+            // Give the PC's BLE scanner time to resume after GATT connection teardown.
+            // BlueZ briefly pauses its scan duty cycle during link-layer cleanup; advertising
+            // too soon puts the first packets in that dead window and the PC misses them.
+            Thread.sleep(350)
+
+            val sharedSecret = ecdhP256(keyPair.private, resolvedPkDev)
+            try {
+                val aesKey = hkdfSha256(ikm = sharedSecret, salt = token, info = pkPhone + resolvedPkDev, length = 32)
+                // Schedule scan restart well after the advertisement window:
+                // Dart will start advertising ~200ms from now, for 1500ms → stops at ~1700ms.
+                // 2200ms gives a 500ms margin so scan never starts during an active advertisement.
+                LockForegroundService.resumeScanAfterGatt(2200)
+                return EciesSession(deviceAddress, token, aesKey, SystemClock.elapsedRealtime())
+            } finally {
+                zeroize(sharedSecret)
+                // best-effort: let keyPair / private key go out of scope; never persisted.
+            }
+        } catch (e: Exception) {
+            // Phase 1 failed — no advertisement will be sent, restart scan promptly.
+            LockForegroundService.resumeScanAfterGatt(400)
+            throw e
         }
     }
 
@@ -286,6 +380,9 @@ class EciesBleClient(private val context: Context) {
 
             override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                 Log.d(TAG, "onMtuChanged mtu=$mtu status=$status — proceeding regardless")
+                // Shorten the connection interval so discovery + write + notify round trips
+                // complete in ~7.5–15 ms instead of the default ~30–50 ms. Non-fatal if refused.
+                try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
                 // MTU negotiation failure is non-fatal; continue with service discovery.
                 gatt.discoverServices()
             }
