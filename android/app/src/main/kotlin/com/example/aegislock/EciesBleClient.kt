@@ -8,6 +8,9 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.Handler
@@ -58,6 +61,8 @@ class EciesBleClient(private val context: Context) {
         // Phase 1 — ECIES key exchange service and characteristic (as per spec).
         val GATT_SERVICE_UUID: UUID = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe8")
         val GATT_CHAR_UUID: UUID    = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe1")
+        // Service d'appairage (…0fe7) : second critère de filtrage au re-scan du PC.
+        val PAIRING_SERVICE_UUID: UUID = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe7")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         // Only one GATT key-exchange at a time: concurrent opens to the same device → status=147.
@@ -128,7 +133,7 @@ class EciesBleClient(private val context: Context) {
         val token = sha256(identifier.toByteArray(Charsets.UTF_8))
 
         // Fast path on a warm session: no GATT, just AES-GCM with the next counter.
-        val sess = obtainSession(deviceAddress, token, timeoutMs)
+        val sess = obtainSession(deviceAddress, identifier, token, timeoutMs)
 
         // Strictly-monotonic per session — required for anti-replay AND to never reuse a
         // (key, nonce) pair. A fresh session restarts at 1 safely because its key is new.
@@ -153,7 +158,7 @@ class EciesBleClient(private val context: Context) {
     }
 
     /** Return a warm cached session, or run Phase 1 (slow GATT handshake) to build one. */
-    private fun obtainSession(deviceAddress: String, token: ByteArray, timeoutMs: Long): EciesSession {
+    private fun obtainSession(deviceAddress: String, identifier: String, token: ByteArray, timeoutMs: Long): EciesSession {
         val now = SystemClock.elapsedRealtime()
         val cached = synchronized(sessionLock) { session }
         if (cached != null &&
@@ -165,7 +170,7 @@ class EciesBleClient(private val context: Context) {
             return cached
         }
 
-        val fresh = performPhase1(deviceAddress, token, timeoutMs)
+        val fresh = performPhase1(deviceAddress, identifier, token, timeoutMs)
         synchronized(sessionLock) {
             session?.let { if (it !== fresh) it.aesKey.fill(0) }
             session = fresh
@@ -174,12 +179,18 @@ class EciesBleClient(private val context: Context) {
     }
 
     /** Phase 1: ephemeral ECDH over GATT → derive and cache the session aes_key. */
-    private fun performPhase1(deviceAddress: String, token: ByteArray, timeoutMs: Long): EciesSession {
+    private fun performPhase1(deviceAddress: String, identifier: String, token: ByteArray, timeoutMs: Long): EciesSession {
         // Pause background scan: GATT + active scan = radio contention on single-radio devices.
         // Only done here (not for cached sessions) to avoid Android's 5-starts/30s scan rate-limit.
         LockForegroundService.cancelPendingScanRestart()
         LockForegroundService.pauseScanForGatt()
         Thread.sleep(100) // let the OS process stopScan before opening GATT
+
+        // Résout l'adresse COURANTE du PC. Windows fait tourner son adresse BLE (RPA),
+        // donc l'adresse mémorisée à l'appairage devient périmée → connexion status=147.
+        // On re-scanne brièvement; à défaut on retombe sur l'adresse stockée (no-op sous
+        // Linux, où l'adresse de l'adaptateur est stable).
+        val device = resolveCurrentDevice(deviceAddress, identifier, 4_000L)
 
         val keyPair = generateP256KeyPair()
         val pkPhone = encodeUncompressed(keyPair.public)
@@ -191,7 +202,7 @@ class EciesBleClient(private val context: Context) {
             for (attempt in 0 until 2) {
                 try {
                     pkDev = performGattKeyExchange(
-                        deviceAddress = deviceAddress,
+                        device = device,
                         token = token,
                         pkPhone = pkPhone,
                         timeoutMs = timeoutMs,
@@ -331,22 +342,85 @@ class EciesBleClient(private val context: Context) {
         return kf.generatePublic(pubSpec)
     }
 
+    /**
+     * Résout l'adresse BLE **courante** du PC par un court re-scan.
+     *
+     * Le téléphone mémorise l'adresse du PC à l'appairage, mais Windows fait tourner son
+     * adresse d'advertising (RPA / serveurs bless séparés), donc l'adresse stockée devient
+     * périmée et la connexion échoue (`status=147`). On scanne, on matche par **nom**
+     * (== identifier, qui est aussi le nom GATT `AegisLock-<hostname>`) ou par **service
+     * UUID** (…0fe8/…0fe7), et on renvoie l'objet `BluetoothDevice` scanné (il porte le bon
+     * type d'adresse, public/random).
+     *
+     * Repli : si rien n'est trouvé dans le délai, on renvoie `getRemoteDevice(fallback)` —
+     * comportement d'avant, donc **aucune régression sous Linux** (adresse stable).
+     */
+    @SuppressLint("MissingPermission")
+    private fun resolveCurrentDevice(
+        fallbackAddress: String,
+        deviceName: String?,
+        timeoutMs: Long,
+    ): BluetoothDevice {
+        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = bluetoothManager.adapter ?: throw IllegalStateException("Bluetooth adapter unavailable")
+        val fallback = adapter.getRemoteDevice(fallbackAddress)
+        val scanner = adapter.bluetoothLeScanner ?: return fallback
+
+        val found = AtomicReference<BluetoothDevice?>(null)
+        val latch = CountDownLatch(1)
+
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val name = result.scanRecord?.deviceName
+                    ?: try { result.device.name } catch (_: Throwable) { null }
+                val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
+                val matchesName = name != null && (name == deviceName || name.startsWith("AegisLock-"))
+                val matchesUuid = uuids.contains(GATT_SERVICE_UUID) || uuids.contains(PAIRING_SERVICE_UUID)
+                if (matchesName || matchesUuid) {
+                    if (found.compareAndSet(null, result.device)) {
+                        Log.d(TAG, "Re-scan: PC résolu à ${result.device.address} (name=$name)")
+                        latch.countDown()
+                    }
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                Log.w(TAG, "Re-scan échoué (errorCode=$errorCode) — repli adresse stockée")
+                latch.countDown()
+            }
+        }
+
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        Log.d(TAG, "Re-scan du PC (name=$deviceName, timeout=${timeoutMs}ms)")
+        try {
+            // Pas de ScanFilter matériel : on filtre dans le callback (nom + UUID) pour rester
+            // robuste à l'absence éventuelle du 128-bit UUID dans l'advert Windows.
+            scanner.startScan(null, settings, callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "startScan a levé (${e.message}) — repli adresse stockée")
+            return fallback
+        }
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } finally {
+            try { scanner.stopScan(callback) } catch (_: Throwable) {}
+        }
+        return found.get() ?: run {
+            Log.d(TAG, "Re-scan: PC introuvable, repli sur adresse stockée $fallbackAddress")
+            fallback
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun performGattKeyExchange(
-        deviceAddress: String,
+        device: BluetoothDevice,
         token: ByteArray,
         pkPhone: ByteArray,
         timeoutMs: Long,
     ): ByteArray {
-        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val adapter = bluetoothManager.adapter ?: throw IllegalStateException("Bluetooth adapter unavailable")
-
-        val device = try {
-            adapter.getRemoteDevice(deviceAddress)
-        } catch (e: IllegalArgumentException) {
-            throw IllegalArgumentException("Invalid device address: $deviceAddress", e)
-        }
-
         val latch = CountDownLatch(1)
         var resultPkDev: ByteArray? = null
         var failure: Throwable? = null
@@ -517,7 +591,7 @@ class EciesBleClient(private val context: Context) {
         val gattRef = AtomicReference<BluetoothGatt?>()
         val connectLatch = CountDownLatch(1)
         Handler(Looper.getMainLooper()).post {
-            Log.d(TAG, "Connecting GATT to $deviceAddress")
+            Log.d(TAG, "Connecting GATT to ${device.address}")
             gattRef.set(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
