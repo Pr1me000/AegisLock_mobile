@@ -29,6 +29,17 @@ class WindowsSigningService {
     return pub;
   }
 
+  /// Write d'enrôlement Windows (protocole v2, 97 octets) :
+  /// `pubKey(65) || HMAC-SHA256(psk, "AegisLock-ENROLL-v1" || pubKey)`.
+  /// Provisionne la clé si besoin. Requiert la psk d'appairage déjà enregistrée.
+  static Future<Uint8List> buildEnrollPayload() async {
+    final Uint8List? payload = await _channel.invokeMethod<Uint8List>('buildEnrollPayload');
+    if (payload == null || payload.length != 97) {
+      throw PlatformException(code: 'bad_result', message: 'buildEnrollPayload invalide');
+    }
+    return payload;
+  }
+
   /// Public key of the existing signing pair (65 raw bytes). Throws if not provisioned.
   static Future<Uint8List> exportPublicKey() async {
     final Uint8List? pub = await _channel.invokeMethod<Uint8List>('exportPublicKey');
@@ -39,6 +50,7 @@ class WindowsSigningService {
   }
 
   /// Sign the PC's 32-byte challenge [nonce] after a strong-biometric prompt.
+  /// Le message signé est `"AegisLock-UNLOCK-v1" || nonce` (séparation de domaine).
   /// Returns the signature as raw `r || s` (64 bytes), the format expected by the
   /// PC's `BCryptVerifySignature`.
   static Future<Uint8List> signChallenge(Uint8List nonce) async {

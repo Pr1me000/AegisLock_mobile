@@ -34,6 +34,7 @@ Stade : Android opérationnel (lock/unlock chiffrés bout-en-bout, widget 1×2, 
 
 - **Ne jamais modifier `EciesBleClient.kt`** sans raison crypto explicite — implémentation ECIES auditée (Phase 1 + construction du paquet AES-GCM).
 - **Ne jamais changer le format `manufacturer_data`** (`counter(4 BE) || ciphertext || tag(16)`) sans synchroniser simultanément avec le repo desktop. Tout décalage casse le déchiffrement silencieusement.
+- **Protocole v2 (psk).** La `psk` lue dans le QR ne doit **jamais** être envoyée en BLE ni loguée. Elle vit dans `PskStore.kt` (chiffrée Keystore). Vecteurs de test : `docs/crypto/cryptographie-mobile.md` §10.5 du repo desktop.
 - **Les UUIDs BLE sont en dur et partagés** avec le desktop (`bf27730d-…0fe7`, `…0fe8`, `…0fe1`). Un changement casse l'appairage de tous les utilisateurs en prod.
 - **Les MethodChannels sont des contrats.** Les noms de channel (`aegislock/ecies`, `aegislock/background`) et les noms de méthodes sont partagés Dart ↔ Kotlin. Modifier un côté sans l'autre provoque un crash à l'exécution.
 - **`LockForegroundService` tourne sans Flutter engine.** N'y ajoute jamais de dépendance vers du code Dart/Flutter — il doit fonctionner quand l'app est tuée.

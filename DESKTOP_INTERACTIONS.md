@@ -3,6 +3,15 @@
 Ce document décrit toutes les interactions réseau/BLE entre l'application Android
 et le daemon desktop. Il suit la séquence chronologique d'une session complète.
 
+> **Protocole v2 (2026-12-01)** — aligné sur le desktop (branche
+> `securite-2026-11-30`, `src/gatt/ecies_crypto.py`). Le QR porte une clé
+> pré-partagée `psk` (32 o) qui **ne transite jamais en BLE** ; elle remplace le
+> TOKEN = SHA-256(identifiant) de la v1, devinable par n'importe qui à portée.
+> Changements : QR §Phase 0, TAG + sel HKDF §Phase 1, balise §Phase 3,
+> enrôlement HMAC + label de signature §Windows. Un téléphone v1 doit être
+> ré-appairé. Vecteurs de test : `docs/crypto/cryptographie-mobile.md` §10.5
+> (repo desktop).
+
 ---
 
 ## Vue d'ensemble
@@ -22,7 +31,7 @@ Phase 0     ──────── GATT connect ──────────
             ◀──────── Notify char 0fe0 : "Authenticated" ────────────────────────
 
 Phase 1     ──────── GATT connect ──────────────────────────────────────────────▶
-(ECIES)     ──────── Write char 0fe1 : TOKEN(32) || PK_phone(65) ───────────────▶
+(ECIES)     ──────── Write char 0fe1 : TAG(32) || PK_phone(65) ─────────────────▶
             ◀──────── Notify char 0fe1 : PK_dev(65) ──────────────────────────────
 
 Phase 2     ──────── advertisement BLE (non-connectable) ────────────────────────▶
@@ -46,9 +55,22 @@ Phase 2     ──────── advertisement BLE (non-connectable) ──�
 
 | Étape | Sens | Contenu |
 |-------|------|---------|
-| 1 | Desktop → QR code | PIN à 6 chiffres (rotation toutes les 15 s) |
+| 1 | Desktop → QR code | `AegisLock-<host>:<PIN>:<psk>` (PIN + psk régénérés toutes les 15 s) |
 | 2 | Mobile → Desktop | `Write` sur char `0fe0` : `"{identifier}:{PIN}"` (UTF-8, plaintext) |
 | 3 | Desktop → Mobile | `Notify` sur char `0fe0` : `"Authenticated"` si PIN valide |
+
+### Contenu du QR (v2)
+
+```
+AegisLock-<host>:<PIN>:<psk base64url sans padding>
+```
+
+Le mobile découpe sur `:` : dernier segment = `psk` (32 o une fois décodée),
+avant-dernier = PIN, le reste = `identifier`. Un QR à 2 segments vient d'un PC v1
+→ message « PC AegisLock trop ancien ». La `psk` est enregistrée **après** la
+notification `Authenticated` (`PskStore.kt` : chiffrée par une clé AES de
+l'AndroidKeyStore) et n'est **jamais** écrite en GATT (le PC refuse un payload
+qui la contient).
 
 ### Format du payload envoyé par le mobile
 
@@ -69,12 +91,14 @@ Phase 2     ──────── advertisement BLE (non-connectable) ──�
 > ```
 
 ### Résultat côté desktop si succès
-- Écrit `paired_device.json` : `{ "token": "<identifier>", "name": "<identifier>", "address": "" }`
+- Écrit `paired_device.json` (nom affiché) et range la `psk` du QR validé dans le
+  trousseau du système
 - Stoppe le serveur de parrainage
 
 ### Résultat côté mobile si succès
-- Sauvegarde `pairing_identifier = "<identifier>"` dans SharedPreferences
-- Sauvegarde `pairing_secret = "<PIN>"` dans SharedPreferences
+- Range la `psk` (`PskStore.store`, invalide toute session ECIES en cache)
+- Sauvegarde `pairing_identifier = "<identifier>"` et `protocol_version = 2`
+  dans SharedPreferences (le PIN n'est plus conservé)
 
 ### Cas d'erreur
 | Cause | Symptôme mobile |
@@ -101,18 +125,18 @@ Phase 2     ──────── advertisement BLE (non-connectable) ──�
 
 | Étape | Sens | Contenu | Taille |
 |-------|------|---------|--------|
-| 1 | Mobile → Desktop | `Write` char `0fe1` : `TOKEN \|\| PK_phone` | 97 octets |
+| 1 | Mobile → Desktop | `Write` char `0fe1` : `TAG \|\| PK_phone` | 97 octets |
 | 2 | Desktop → Mobile | `Notify` char `0fe1` : `PK_dev` | 65 octets |
 
 ### Payload Write (mobile → desktop)
 
 ```
-TOKEN(32) || PK_phone(65)    = 97 octets
+TAG(32) || PK_phone(65)    = 97 octets
 ```
 
 | Champ | Calcul | Taille |
 |-------|--------|--------|
-| `TOKEN` | `SHA-256(identifier.toByteArray(UTF-8))` | 32 octets |
+| `TAG` | `HMAC-SHA256(psk, "AegisLock-ECIES-v1" \|\| PK_phone)` | 32 octets |
 | `PK_phone` | Clé publique P-256 éphémère, format non compressé `0x04 \|\| X(32) \|\| Y(32)` | 65 octets |
 
 ### Payload Notify (desktop → mobile)
@@ -129,7 +153,7 @@ Format non compressé `0x04 || X(32) || Y(32)`.
 shared_secret  = ECDH-P256(sk_local, PK_peer)
 aes_key(32)    = HKDF-SHA256(
                    ikm  = shared_secret,
-                   salt = TOKEN,          ← 32 octets, pas une chaîne hex
+                   salt = psk,            ← 32 octets bruts (jamais transmis)
                    info = PK_phone || PK_dev,  ← PK_phone EN PREMIER
                    len  = 32
                  )
@@ -137,8 +161,10 @@ aes_key(32)    = HKDF-SHA256(
 
 ### Validation côté desktop
 1. Vérifie que la taille reçue est exactement 97 octets.
-2. Calcule `stored_token = SHA-256(paired_device.json::token)`.
-3. Compare en temps constant (`hmac.compare_digest`) → rejet silencieux si différent.
+2. Recalcule `TAG` avec la `psk` de l'appairage et compare en temps constant
+   (`hmac.compare_digest`) → rejet silencieux si différent (pas de Notify).
+3. Refuse un `PK_phone` déjà vu (anti-rejeu persisté) : toujours générer une
+   paire éphémère neuve par Phase 1.
 4. Génère `sk_dev` éphémère, calcule `PK_dev`, dérive `aes_key`.
 5. Stocke `(aes_key, counter=-1)` en mémoire, attend Phase 2.
 
@@ -146,7 +172,7 @@ aes_key(32)    = HKDF-SHA256(
 | Cause | Symptôme |
 |-------|----------|
 | Phase 0 jamais effectuée | `paired_device.json` absent → rejet silencieux, Phase 2 ignorée |
-| `identifier` différent entre Phase 0 et Phase 1 | TOKEN mismatch → rejet silencieux |
+| `psk` absente / différente (téléphone v1, ré-appairage côté PC) | TAG invalide → pas de Notify → timeout `PK_dev` ; côté mobile `psk_missing` → « rescannez le QR » |
 | Desktop non lancé | Timeout GATT (défaut 12 s) |
 | Service ECIES absent | Exception `AEGIS characteristic not found` |
 
@@ -253,24 +279,44 @@ ping|<rssi_threshold>|<delay_sec>
 | `rssi_threshold` | Seuil RSSI (dBm) configuré sur le téléphone (slider de distance) | `-65` |
 | `delay_sec` | Délai de grâce avant verrouillage une fois hors de portée | `10` |
 
+Variante **`ping|off`** : envoyée une fois par le service à son arrêt (auto-lock
+désactivé sur le téléphone, réinitialisation). Le desktop se **désarme** ; sans
+elle, l'arrêt des balises ressemblerait à un départ du téléphone → verrouillage.
+
+Bornes acceptées par le desktop (sinon champ ignoré, réglage du PC utilisé) :
+seuil −100…−20 dBm, délai 0…600 s.
+
 > Le seuil et le délai voyagent **dans le beacon** : aucun canal de config séparé.
 > Le desktop les applique dès réception ; il retombe sur `app.settings.rssi_threshold`
 > / `app.settings.lock_delay_sec` tant qu'aucun heartbeat n'a été reçu.
 
-### Décision côté desktop (`ble.py`)
+### Décision côté desktop (`src/ble/proximity.py`, `src/ui/autolock.py`)
 1. Déchiffre le beacon comme en Phase 2 (même clé, même anti-replay).
-2. Si le plaintext commence par `ping` → met à jour `last_seen = now`, RSSI (moyenne
-   glissante), `threshold`/`delay` — **n'exécute aucune commande**.
-3. Boucle de surveillance (gated par `app.settings.auto_lock`) : si le téléphone est
-   **hors de portée** (RSSI moyen < `threshold`) **ou absent** (aucun heartbeat depuis
-   ~4 s) pendant `delay_sec`, appelle `lock_computer()` une fois (debounce jusqu'au
-   retour en portée).
+2. Seule la **première réception d'un compteur** compte. Les ré-émissions du même
+   advertisement entre deux battements sont ignorées, **RSSI compris** : ce RSSI
+   serait celui de la radio qui ré-émet (un tiers pourrait sinon re-diffuser les
+   balises pour fausser la mesure). → chaque battement DOIT porter un compteur neuf.
+3. `ping…` → `last_seen = now`, RSSI (médiane sur 10 s), `threshold`/`delay` du
+   téléphone (prioritaires sur ceux du PC) — **n'exécute aucune commande**.
+4. Évaluation chaque seconde (gated par `app.settings.auto_lock`) : si le téléphone
+   est **hors de portée** (médiane RSSI < `threshold`) ou **absent** (aucun compteur
+   neuf depuis **30 s** — marge pour les pauses de balise pendant un GATT Phase 1)
+   pendant `delay_sec`, appelle `lock_computer()` une fois (ré-armé au retour en
+   portée ; nouvelle tentative + notification si le verrouillage échoue).
+5. **Session détruite au verrouillage.** Le PC zéroïse sa clé Phase 2 à chaque
+   `lock` (commande ou auto-lock) et après 10 min. → le mobile fait **toujours une
+   Phase 1 neuve avant `unlock`** (`EciesBleClient` : `forceFresh`) et abandonne sa
+   session après `lock`. Un `unlock` capturé loin du PC ne peut plus être rejoué.
+6. **Une seule annonce Phase 2 à la fois** : le service suspend la balise pendant
+   une commande (déjà le cas : `pauseBeacon`). Sinon une balise N+1 reçue avant
+   `unlock` N ferait rejeter l'unlock par l'anti-replay.
 
 ### Cas d'erreur / notes
 | Cause | Comportement |
 |-------|--------------|
-| Auto-lock désactivé côté desktop (`app.settings.auto_lock = False`) | Aucun verrouillage auto, le heartbeat est ignoré |
-| Téléphone jamais vu (`last_seen == 0`) | Pas de verrouillage (évite un faux lock au démarrage) |
+| Auto-lock désactivé côté desktop (`app.settings.auto_lock = False`) | Aucun verrouillage auto (dashboard PC : « désactivé sur ce PC ») |
+| Téléphone jamais vu, ou `ping|off` reçu | Pas de verrouillage (moniteur désarmé) |
+| Service Android tué par l'OS | Plus de balise → absent → verrouillage (fail-secure) |
 | Session ECIES absente | Beacon non déchiffrable → ignoré (comme Phase 2) |
 | Calibration RSSI | Le seuil dBm est calibré côté téléphone (réception) ; côté desktop (réception du téléphone) il est approximatif — ajustable via le slider |
 
@@ -337,7 +383,8 @@ Phase 0 n'est rejouée que si le desktop a perdu `paired_device.json`
 |-----|---------|-------------|
 | `target_device_id` | Adresse MAC BLE du desktop cible | Phase 1 (GATT connect) |
 | `pairing_identifier` | Identifiant cryptographique (`token`) | Phase 1 (calcul TOKEN) |
-| `pairing_secret` | PIN (référence locale uniquement) | Phase 2 payload `id_pin` |
+| `protocol_version` | `2` après un appairage v2 | Détection des appairages v1 à refaire |
+| *(`PskStore`, prefs `aegislock_secure`)* | `psk` chiffrée par une clé AES AndroidKeyStore (`aegislock_psk_wrap`) | Phase 1 (TAG + sel HKDF), enrôlement Windows |
 | `display_name` | Nom local du téléphone dans l'advertisement | Phase 2 (`localName`) |
 | `desktop_payload_mode` | Format du plaintext Phase 2 | Phase 2 |
 
@@ -361,7 +408,7 @@ ne décrit que le **transport mobile**.
 | UUID | Rôle | Sens | Op | Taille |
 |------|------|------|----|--------|
 | `…0fe9` | Service Windows | — | — | — |
-| `…0fea` | Enrôlement pubKey | tel → PC | WRITE | 65 o |
+| `…0fea` | Enrôlement pubKey | tel → PC | WRITE | 97 o |
 | `…0feb` | Nonce (challenge) | PC → tel | NOTIFY | 32 o |
 | `…0fec` | Signature | tel → PC | WRITE | 64 o (ok) / 0 o (refus) |
 
@@ -372,7 +419,9 @@ Payloads **bruts** (l'UUID identifie le type, pas de header).
 2. Le PC démarre le serveur `…0fe9` **après** le PIN (Windows uniquement).
 3. Le téléphone re-découvre les services ; si `…0fe9` est présent → c'est un PC
    Windows → il provisionne (si besoin) sa paire ECDSA persistante
-   (`aegislock_signing`, Keystore) et **écrit la pubKey SEC1 65 o** sur `…0fea`.
+   (`aegislock_signing`, Keystore) et écrit sur `…0fea` (v2, 97 o) :
+   `pubKey(65) || HMAC-SHA256(psk, "AegisLock-ENROLL-v1" || pubKey)(32)`.
+   Sans ce TAG le PC ignore le write (un tiers à portée ne peut pas enrôler sa clé).
 4. Persiste `target_os='windows'` + `windows_enrolled=true`. **Non bloquant** :
    l'absence de `…0fe9` (PC Linux) ou un échec n'empêche pas l'appairage.
 
@@ -380,8 +429,10 @@ Payloads **bruts** (l'UUID identifie le type, pas de header).
 1. Le téléphone connecte le PC, découvre `…0fe9`, subscribe `…0feb`.
 2. À l'écran de verrouillage, l'utilisateur déclenche l'unlock côté PC → le PC
    NOTIFY un nonce **32 o** sur `…0feb`.
-3. Le téléphone signe `SHA-256(nonce)` sous biométrie (clé Keystore) → **`r‖s`
-   64 o** écrit sur `…0fec`. Refus/erreur biométrie → **write vide (0 o)**.
+3. Le téléphone signe `"AegisLock-UNLOCK-v1" || nonce` (ECDSA-SHA256, séparation
+   de domaine v2) sous biométrie (clé Keystore) → **`r‖s` 64 o** écrit sur `…0fec`.
+   Une signature sur le nonce brut est refusée par le PC. Refus/erreur biométrie →
+   **write vide (0 o)**.
 4. Règles dures : **toujours répondre** (64 o ou 0 o) ; ne jamais réutiliser un
    nonce (signer le plus récent en cas de rafale).
 

@@ -114,6 +114,16 @@ class _DashboardPageState extends State<DashboardPage> {
       _desktopPayloadMode  = prefs.getString('desktop_payload_mode') ?? 'id_pin';
       _targetOs            = prefs.getString('target_os') ?? 'linux';
     });
+    // Appairage antérieur au protocole v2 (pas de psk) : le PC refuse désormais
+    // l'ancien TOKEN devinable → ré-appairage obligatoire.
+    if (_pairingIdentifier != null) {
+      bool hasPsk = true;
+      try { hasPsk = await SecurityService.hasPsk(); } catch (_) {}
+      if (!hasPsk && mounted && !_disposed) {
+        setState(() => _lastError =
+            "Mise à jour de sécurité : rescannez le QR du PC dans Config.");
+      }
+    }
   }
 
   /// Aiguillage du bouton « Déverrouiller » : sur un PC Windows, l'unlock passe
@@ -280,6 +290,8 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   String _friendlyError(String raw) {
+    if (raw.contains('psk_missing'))
+      return "Mise à jour de sécurité : rescannez le QR du PC dans Config.";
     if (raw.contains('characteristic not found'))
       return "Appairage expiré — réappairez dans Config.";
     if (raw.contains('status=147') || raw.contains('CONN_FAIL'))
