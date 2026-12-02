@@ -6,6 +6,7 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../security_service.dart';
 import '../windows_ble.dart';
 import '../windows_signing_service.dart';
 
@@ -81,23 +82,39 @@ class _PairingState extends State<Pairing> {
       return;
     }
 
-    String identifier;
-    String pin;
-    if (raw.contains(':')) {
-      final parts = raw.split(':');
-      identifier = parts.first.trim();
-      pin = parts.sublist(1).join(':').trim();
-    } else {
-      identifier = 'telephone';
-      pin = raw;
+    // Protocole v2 : AegisLock-<host>:<PIN>:<psk>. La psk ne quitte jamais le
+    // téléphone (seuls identifiant + PIN sont écrits en GATT).
+    final qr = PairingQr.parse(raw);
+    final bool pskOk = qr != null && await SecurityService.validatePsk(qr.psk);
+    if (qr == null || !pskOk) {
+      if (mounted) {
+        setState(() {
+          _errorText = raw.split(':').length == 2
+              ? "PC AegisLock trop ancien — mettez-le à jour puis rescannez."
+              : "QR code non reconnu — scannez le QR affiché par AegisLock.";
+          _step = _Step.scan;
+        });
+      }
+      _isFinishing = false;
+      _startBleScan();
+      await _restartScanner();
+      return;
     }
+    final String identifier = qr.identifier;
+    final String pin = qr.pin;
 
     // Pick device: strongest nearby AegisLock, fallback to saved target
     String? deviceAddress;
     String? deviceName;
 
     if (_nearbyDevices.isNotEmpty) {
-      final best = _nearbyDevices.values.reduce(
+      // Préfère le PC dont le nom correspond au QR (évite de choisir un autre
+      // périphérique annonçant l'UUID AegisLock), sinon le plus fort.
+      final named = _nearbyDevices.values
+          .where((r) => r.device.platformName == identifier)
+          .toList();
+      final candidates = named.isNotEmpty ? named : _nearbyDevices.values.toList();
+      final best = candidates.reduce(
         (a, b) => a.rssi > b.rssi ? a : b,
       );
       deviceAddress = best.device.remoteId.str;
@@ -184,7 +201,7 @@ class _PairingState extends State<Pairing> {
       subscription = authChar.onValueReceived.listen((value) {
         if (completer.isCompleted) return;
         final response = String.fromCharCodes(value).trim().toLowerCase();
-        if (response.contains('authenticated') || response == 'ok') {
+        if (response == 'authenticated' || response == 'ok') {
           completer.complete();
         }
       });
@@ -199,6 +216,9 @@ class _PairingState extends State<Pairing> {
         ),
       );
 
+      // PIN validé : le PC a enregistré la psk du QR, on enregistre la même.
+      await SecurityService.storePsk(qr.psk);
+
       // Persist device + credentials (clear old first)
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('target_device_id', deviceAddress);
@@ -206,7 +226,7 @@ class _PairingState extends State<Pairing> {
       await prefs.remove('pairing_identifier');
       await prefs.remove('pairing_secret');
       await prefs.setString('pairing_identifier', identifier);
-      await prefs.setString('pairing_secret', pin);
+      await prefs.setInt('protocol_version', 2);
 
       // Windows : enrôler la pubKey ECDSA APRÈS le PIN. Le serveur d'enrôlement
       // (…0fe9/…0fea) n'est démarré côté PC qu'après le PIN, et uniquement sur
@@ -246,7 +266,7 @@ class _PairingState extends State<Pairing> {
     }
   }
 
-  /// Enrôle la pubKey ECDSA du téléphone sur le PC s'il s'agit d'un PC **Windows**
+  /// Enrôle la pubKey ECDSA du téléphone (+ TAG HMAC-psk) sur le PC s'il s'agit d'un PC **Windows**
   /// (détecté par la présence du service GATT `…0fe9`). Réutilise la connexion de
   /// l'appairage. Retourne `true` si le PC est Windows et la pubKey a été écrite.
   ///
@@ -267,8 +287,10 @@ class _PairingState extends State<Pairing> {
       }
       if (enrollChar == null) return false; // PC Linux ou service indisponible
 
-      final pubKey = await WindowsSigningService.provision(); // 65 o, sans biométrie
-      await enrollChar.write(pubKey, withoutResponse: false);
+      // pubKey(65) || HMAC(psk, "AegisLock-ENROLL-v1" || pubKey) : sans ce TAG le PC
+      // refuse la clé (un tiers à portée ne peut pas enrôler la sienne).
+      final payload = await WindowsSigningService.buildEnrollPayload();
+      await enrollChar.write(payload, withoutResponse: false);
       return true;
     } catch (_) {
       return false; // best-effort, ne bloque jamais l'appairage

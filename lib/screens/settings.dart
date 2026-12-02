@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:local_auth/local_auth.dart';
 
 import '../background_lock_service.dart';
+import '../security_service.dart';
 import '../rssi_distance.dart';
 import 'pairing.dart';
 
@@ -230,7 +231,13 @@ class _SettingsPageState extends State<SettingsPage>
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('pairing_identifier');
     await prefs.remove('pairing_secret');
-    if (_autoLockEnabled) await BackgroundLockService.stop();
+    await prefs.remove('protocol_version');
+    if (_autoLockEnabled) {
+      // Le service envoie « ping|off » au PC puis efface lui-même la psk.
+      await BackgroundLockService.stop(clearPsk: true);
+    } else {
+      try { await SecurityService.clearPsk(); } catch (_) {}
+    }
     await prefs.setBool('auto_lock_enabled', false);
     await prefs.setBool('auto_unlock_enabled', false);
     await _loadPrefs();

@@ -63,6 +63,7 @@ class LockForegroundService : Service() {
         const val EXTRA_THRESHOLD     = "threshold"
         const val EXTRA_DELAY         = "delay_sec"
         const val EXTRA_AUTO_UNLOCK   = "auto_unlock_enabled"
+        const val EXTRA_CLEAR_PSK     = "clear_psk"
 
         const val BG_PREFS    = "aegislock_bg"
         const val KEY_ENABLED = "bg_service_enabled"
@@ -72,6 +73,9 @@ class LockForegroundService : Service() {
         // Rafraîchissement du beacon : nouveau counter à chaque battement pour que le
         // desktop l'accepte (anti-replay) et rafraîchisse last_seen + RSSI.
         private const val BEACON_INTERVAL_MS = 2_000L
+
+        // Désarme l'auto-lock côté PC (auto-lock désactivé sur le téléphone).
+        private const val BEACON_OFF = "ping|off"
 
         // Watchdog : relance le beacon toutes les 4 min (anti mort silencieuse de la radio).
         private const val WATCHDOG_INTERVAL_MS = 4 * 60 * 1000L
@@ -199,7 +203,24 @@ class LockForegroundService : Service() {
                 Log.d(TAG, "Stop requested")
                 getSharedPreferences(BG_PREFS, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ENABLED, false).apply()
-                stopSelf()
+                beaconWanted = false
+                stopBeacon()
+                loadTargetIfMissing()
+                val clearPsk = intent?.getBooleanExtra(EXTRA_CLEAR_PSK, false) == true
+                // stopSelf(startId) : sans effet si l'auto-lock est réactivé entre-temps.
+                val finish: () -> Unit = {
+                    if (clearPsk) PskStore.clear(applicationContext)
+                    stopSelf(startId)
+                }
+                if (targetAddress.isNullOrBlank() || pairingIdentifier.isNullOrBlank()) {
+                    finish()
+                } else {
+                    // Prévient le PC que l'auto-lock est désactivé (sinon l'arrêt des
+                    // balises ressemblerait à un départ → verrouillage). Cf. §Phase 3.
+                    // Arrêt (et effacement éventuel de la psk) seulement une fois
+                    // l'annonce terminée ou en échec — pas sur un délai fixe.
+                    sendCommand("ping", payload = BEACON_OFF, onFinished = finish)
+                }
                 return START_NOT_STICKY
             }
             ACTION_LOCK_NOW -> {
@@ -453,15 +474,20 @@ class LockForegroundService : Service() {
 
     // ── Commande one-shot (widget LOCK_NOW/UNLOCK_NOW, auto-unlock USER_PRESENT) ──
 
-    private fun sendCommand(command: String) {
+    private fun sendCommand(command: String, payload: String? = null, onFinished: (() -> Unit)? = null) {
         val addr = targetAddress
         val id   = pairingIdentifier
         if (addr.isNullOrBlank() || id.isNullOrBlank()) {
             Log.w(TAG, "sendCommand($command): missing target or identifier")
+            onFinished?.let { f -> mainHandler.post { f() } }
             return
         }
 
-        updateNotification(if (command == "lock") "Envoi du verrou au PC…" else "Déverrouillage en cours…")
+        updateNotification(when (command) {
+            "lock"   -> "Envoi du verrou au PC…"
+            "unlock" -> "Déverrouillage en cours…"
+            else     -> "Arrêt du verrouillage automatique…"
+        })
 
         // Pause du beacon continu le temps d'émettre la commande (mono-radio).
         cancelPendingScanRestart()
@@ -476,10 +502,14 @@ class LockForegroundService : Service() {
                         deviceAddress = addr,
                         identifier    = id,
                         command       = command,
+                        payload       = payload,
                     )
                 Log.d(TAG, "Payload ready (${mfrData.size} B) — advertising")
                 mainHandler.post { advertise(mfrData, command) }
+                // Fenêtre d'annonce one-shot : 2 s (+300 ms de relance éventuelle).
+                onFinished?.let { f -> mainHandler.postDelayed({ f() }, 2_600) }
             } catch (e: Exception) {
+                onFinished?.let { f -> mainHandler.post { f() } }
                 Log.e(TAG, "sendCommand ECIES failed: $e")
                 updateNotification("Échec — réessai au prochain signal")
             } finally {
@@ -487,6 +517,12 @@ class LockForegroundService : Service() {
                 mainHandler.postDelayed(beaconResumeRunnable, 2_400)
             }
         }
+    }
+
+    private fun doneText(command: String) = when (command) {
+        "lock"   -> "Verrou envoyé"
+        "unlock" -> "PC déverrouillé"
+        else     -> "Verrouillage automatique désactivé"
     }
 
     @SuppressLint("MissingPermission")
@@ -553,7 +589,7 @@ class LockForegroundService : Service() {
             override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
                 if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
                     Log.d(TAG, "'$command' advertisement started (extended, txPower=$txPower)")
-                    updateNotification(if (command == "lock") "Verrou envoyé" else "PC déverrouillé")
+                    updateNotification(doneText(command))
                 } else {
                     Log.e(TAG, "Extended advertising failed status=$status")
                     advertiseSetCallback = null
@@ -590,7 +626,7 @@ class LockForegroundService : Service() {
         advertiseCallback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
                 Log.d(TAG, "'$command' advertisement started (legacy)")
-                updateNotification(if (command == "lock") "Verrou envoyé" else "PC déverrouillé")
+                updateNotification(doneText(command))
                 mainHandler.postDelayed({
                     updateNotification("Émission du beacon de présence")
                 }, 2_500)

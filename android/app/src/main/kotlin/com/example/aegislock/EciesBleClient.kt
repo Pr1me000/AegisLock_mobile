@@ -45,8 +45,13 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Android-side ECIES client for AegisLock.
  *
- * Implements:
- * - Phase 1: ephemeral P-256 ECDH over GATT (token || PK_phone -> notify PK_dev)
+ * Implements (protocole v2, miroir de desktop `src/gatt/ecies_crypto.py`) :
+ * - Phase 1: ephemeral P-256 ECDH over GATT
+ *     write  TAG(32) || PK_phone(65),  TAG = HMAC-SHA256(psk, "AegisLock-ECIES-v1" || PK_phone)
+ *     notify PK_dev(65)
+ *     aes_key = HKDF-SHA256(ikm = ECDH, salt = psk, info = PK_phone || PK_dev, 32)
+ *   `psk` (32 o) vient du QR d'appairage ([PskStore]) et ne transite jamais en BLE.
+ *   L'ancien TOKEN = SHA-256(identifiant) était devinable : le PC v2 le refuse.
  * - Phase 2: AES-256-GCM encryption and returns manufacturerData bytes:
  *     counter(4) || ciphertext || tag(16)
  *
@@ -64,6 +69,28 @@ class EciesBleClient(private val context: Context) {
         // Service d'appairage (…0fe7) : second critère de filtrage au re-scan du PC.
         val PAIRING_SERVICE_UUID: UUID = UUID.fromString("bf27730d-860a-4e09-889c-2d8b6a9e0fe7")
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        private val PHASE1_LABEL = "AegisLock-ECIES-v1".toByteArray(Charsets.US_ASCII)
+        private val ENROLL_LABEL = "AegisLock-ENROLL-v1".toByteArray(Charsets.US_ASCII)
+
+        /** TAG Phase 1 = HMAC-SHA256(psk, "AegisLock-ECIES-v1" || PK_phone). */
+        fun phase1Tag(psk: ByteArray, pkPhone: ByteArray): ByteArray =
+            hmac(psk, PHASE1_LABEL + pkPhone)
+
+        /**
+         * Write d'enrôlement Windows (…0fea, 97 o) :
+         * PUBKEY(65) || HMAC-SHA256(psk, "AegisLock-ENROLL-v1" || PUBKEY).
+         */
+        fun buildEnrollPayload(psk: ByteArray, pubKey: ByteArray): ByteArray {
+            require(pubKey.size == 65 && pubKey[0] == 0x04.toByte()) { "pubKey SEC1 65 o attendue" }
+            return pubKey + hmac(psk, ENROLL_LABEL + pubKey)
+        }
+
+        private fun hmac(key: ByteArray, data: ByteArray): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(data)
+        }
 
         // Only one GATT key-exchange at a time: concurrent opens to the same device → status=147.
         private val gattSemaphore = java.util.concurrent.Semaphore(1)
@@ -89,17 +116,24 @@ class EciesBleClient(private val context: Context) {
          * changes or the service (re)starts, so a PC-side restart self-heals.
          */
         fun invalidateSession() {
+            // Pas de fill(0) ici : invalidateSession() est appelée hors de gattSemaphore
+            // et la clé peut être en cours d'usage (chiffrer avec une clé à zéro rendrait
+            // le plaintext lisible). La génération empêche aussi une Phase 1 en cours de
+            // réinstaller une session dérivée d'une psk effacée.
             synchronized(sessionLock) {
-                session?.aesKey?.fill(0)
+                generation++
                 session = null
             }
         }
+
+        // Incrémentée à chaque invalidation (protégée par sessionLock).
+        private var generation = 0L
     }
 
     /** A live ECIES session: derived key + the strictly-monotonic Phase 2 counter. */
     private class EciesSession(
         val deviceAddress: String,
-        val token: ByteArray,
+        val pskId: ByteArray,   // SHA-256(psk) : invalide le cache si la psk change
         val aesKey: ByteArray,
         val createdAtMs: Long,
     ) {
@@ -130,10 +164,19 @@ class EciesBleClient(private val context: Context) {
         payload: String? = null,
         timeoutMs: Long = 12_000L,
     ): ByteArray {
-        val token = sha256(identifier.toByteArray(Charsets.UTF_8))
-
-        // Fast path on a warm session: no GATT, just AES-GCM with the next counter.
-        val sess = obtainSession(deviceAddress, identifier, token, timeoutMs)
+        val psk = PskStore.load(context)
+            ?: throw IllegalStateException("psk_missing: appairage v2 requis — rescannez le QR du PC")
+        val normalizedCmd = command.lowercase(Locale.ROOT)
+        // Le PC détruit sa session à chaque verrouillage et la borne à 10 min (anti-rejeu
+        // différé, audit desktop 2026-12-01 F-01) : un `unlock` exige donc TOUJOURS une
+        // Phase 1 neuve — ce qui prouve aussi que le téléphone est à portée du PC.
+        val forceFresh = payload == null && normalizedCmd == "unlock"
+        val sess = try {
+            // Fast path on a warm session: no GATT, just AES-GCM with the next counter.
+            obtainSession(deviceAddress, identifier, psk, timeoutMs, forceFresh)
+        } finally {
+            zeroize(psk)
+        }
 
         // Strictly-monotonic per session — required for anti-replay AND to never reuse a
         // (key, nonce) pair. A fresh session restarts at 1 safely because its key is new.
@@ -148,38 +191,61 @@ class EciesBleClient(private val context: Context) {
             when (normalized) {
                 "lock" -> "lock"
                 "unlock" -> "unlock"
+                "ping" -> "ping"
                 else -> throw IllegalArgumentException("Unsupported command: $command")
             }.toByteArray(Charsets.UTF_8)
         }
 
-        // aesKey belongs to the live session — zeroized on invalidateSession(), not here.
+        // aesKey belongs to the live session — zeroized when replaced (under gattSemaphore).
         val cipherAndTag = aes256GcmEncrypt(key = sess.aesKey, iv = iv, plaintext = plaintext)
+        if (payload == null && normalizedCmd == "lock") {
+            // Le PC va détruire cette session en verrouillant : inutile de la réutiliser
+            // (les balises suivantes seraient ignorées jusqu'à l'expiration du cache).
+            synchronized(sessionLock) { if (session === sess) session = null }
+        }
         return counterBytes + cipherAndTag
     }
 
     /** Return a warm cached session, or run Phase 1 (slow GATT handshake) to build one. */
-    private fun obtainSession(deviceAddress: String, identifier: String, token: ByteArray, timeoutMs: Long): EciesSession {
+    private fun obtainSession(
+        deviceAddress: String,
+        identifier: String,
+        psk: ByteArray,
+        timeoutMs: Long,
+        forceFresh: Boolean = false,
+    ): EciesSession {
         val now = SystemClock.elapsedRealtime()
-        val cached = synchronized(sessionLock) { session }
-        if (cached != null &&
+        val pskId = sha256(psk)
+        val (cached, gen) = synchronized(sessionLock) { session to generation }
+        if (!forceFresh && cached != null &&
             cached.deviceAddress == deviceAddress &&
-            cached.token.contentEquals(token) &&
+            cached.pskId.contentEquals(pskId) &&
             now - cached.createdAtMs < SESSION_TTL_MS
         ) {
             Log.d(TAG, "Reusing cached ECIES session (counter=${cached.counter.get()}) — skipping GATT")
             return cached
         }
 
-        val fresh = performPhase1(deviceAddress, identifier, token, timeoutMs)
+        val fresh = performPhase1(deviceAddress, identifier, psk, pskId, timeoutMs)
         synchronized(sessionLock) {
-            session?.let { if (it !== fresh) it.aesKey.fill(0) }
-            session = fresh
+            if (generation == gen) {
+                // Sous gattSemaphore : aucune autre construction n'utilise l'ancienne clé.
+                session?.let { if (it !== fresh) it.aesKey.fill(0) }
+                session = fresh
+            }
+            // Sinon (psk effacée/changée pendant la Phase 1) : on ne met pas en cache.
         }
         return fresh
     }
 
     /** Phase 1: ephemeral ECDH over GATT → derive and cache the session aes_key. */
-    private fun performPhase1(deviceAddress: String, identifier: String, token: ByteArray, timeoutMs: Long): EciesSession {
+    private fun performPhase1(
+        deviceAddress: String,
+        identifier: String,
+        psk: ByteArray,
+        pskId: ByteArray,
+        timeoutMs: Long,
+    ): EciesSession {
         // Pause background scan: GATT + active scan = radio contention on single-radio devices.
         // Only done here (not for cached sessions) to avoid Android's 5-starts/30s scan rate-limit.
         LockForegroundService.cancelPendingScanRestart()
@@ -194,6 +260,8 @@ class EciesBleClient(private val context: Context) {
 
         val keyPair = generateP256KeyPair()
         val pkPhone = encodeUncompressed(keyPair.public)
+        // Write Phase 1 v2 : TAG(32) || PK_phone(65) — 97 o comme en v1.
+        val phase1Payload = phase1Tag(psk, pkPhone) + pkPhone
 
         // Retry once on transient GATT failures (e.g. Android error 133).
         var pkDev: ByteArray? = null
@@ -203,8 +271,7 @@ class EciesBleClient(private val context: Context) {
                 try {
                     pkDev = performGattKeyExchange(
                         device = device,
-                        token = token,
-                        pkPhone = pkPhone,
+                        phase1Payload = phase1Payload,
                         timeoutMs = timeoutMs,
                     )
                     break
@@ -223,12 +290,12 @@ class EciesBleClient(private val context: Context) {
 
             val sharedSecret = ecdhP256(keyPair.private, resolvedPkDev)
             try {
-                val aesKey = hkdfSha256(ikm = sharedSecret, salt = token, info = pkPhone + resolvedPkDev, length = 32)
+                val aesKey = hkdfSha256(ikm = sharedSecret, salt = psk, info = pkPhone + resolvedPkDev, length = 32)
                 // Schedule scan restart well after the advertisement window:
                 // Dart will start advertising ~200ms from now, for 1500ms → stops at ~1700ms.
                 // 2200ms gives a 500ms margin so scan never starts during an active advertisement.
                 LockForegroundService.resumeScanAfterGatt(2200)
-                return EciesSession(deviceAddress, token, aesKey, SystemClock.elapsedRealtime())
+                return EciesSession(deviceAddress, pskId, aesKey, SystemClock.elapsedRealtime())
             } finally {
                 zeroize(sharedSecret)
                 // best-effort: let keyPair / private key go out of scope; never persisted.
@@ -417,8 +484,7 @@ class EciesBleClient(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun performGattKeyExchange(
         device: BluetoothDevice,
-        token: ByteArray,
-        pkPhone: ByteArray,
+        phase1Payload: ByteArray,
         timeoutMs: Long,
     ): ByteArray {
         val latch = CountDownLatch(1)
@@ -526,8 +592,8 @@ class EciesBleClient(private val context: Context) {
                 val characteristic = descriptor.characteristic
                 if (characteristic.uuid != GATT_CHAR_UUID) return
 
-                Log.d(TAG, "Writing TOKEN(32)||PK_phone(65) = 97 bytes")
-                val payload = token + pkPhone // 32 + 65 = 97
+                Log.d(TAG, "Writing TAG(32)||PK_phone(65) = 97 bytes")
+                val payload = phase1Payload // 32 + 65 = 97
                 characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
 
                 val ok = writeCharacteristicCompat(gatt, characteristic, payload)
@@ -546,7 +612,7 @@ class EciesBleClient(private val context: Context) {
                 Log.d(TAG, "onCharacteristicWrite status=$status")
                 if (characteristic.uuid != GATT_CHAR_UUID) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    failure = IllegalStateException("Token||PK_phone write failed (status=$status)")
+                    failure = IllegalStateException("TAG||PK_phone write failed (status=$status)")
                     latch.countDown()
                     safeDisconnect(gatt)
                     return

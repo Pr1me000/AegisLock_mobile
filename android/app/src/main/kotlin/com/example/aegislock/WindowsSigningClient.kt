@@ -21,7 +21,10 @@ import java.security.spec.ECGenParameterSpec
  *   (`setUserAuthenticationRequired(true)`), bound to a single use through a
  *   `BiometricPrompt.CryptoObject` — the prompt is driven by [MainActivity].
  * - Challenge-response: the PC sends a 32-byte nonce, the phone returns
- *   `ECDSA(SHA-256(nonce))` serialized as raw **r || s, 64 bytes** (no DER/ASN.1).
+ *   `ECDSA-SHA256("AegisLock-UNLOCK-v1" || nonce)` serialized as raw **r || s, 64 bytes**
+ *   (no DER/ASN.1). Le label (séparation de domaine, protocole v2) garantit que la clé
+ *   ne signe jamais 32 octets arbitraires choisis par un tiers ; le PC refuse une
+ *   signature sur le nonce brut (desktop `challenge.signed_message`).
  *
  * BLE transport (out of scope for this class — it only produces/consumes raw bytes):
  * implemented in Dart over `flutter_blue_plus` against the now-frozen Windows GATT
@@ -38,6 +41,8 @@ class WindowsSigningClient(@Suppress("unused") private val context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         /** The PC challenge nonce is exactly 32 bytes (chiffrement_windows.md). */
         private const val CHALLENGE_NONCE_LEN = 32
+        /** Préfixe signé avant le nonce (desktop `UNLOCK_SIGN_LABEL`). */
+        val UNLOCK_SIGN_LABEL: ByteArray = "AegisLock-UNLOCK-v1".toByteArray(Charsets.US_ASCII)
     }
 
     /** True once [provisionSigningKey] has created the persistent key pair. */
@@ -110,6 +115,7 @@ class WindowsSigningClient(@Suppress("unused") private val context: Context) {
         require(nonce.size == CHALLENGE_NONCE_LEN) {
             "Challenge nonce must be $CHALLENGE_NONCE_LEN bytes (got ${nonce.size})"
         }
+        signature.update(UNLOCK_SIGN_LABEL)
         signature.update(nonce)
         val der = signature.sign() // ASN.1 DER SEQUENCE { INTEGER r, INTEGER s }
         return derToRawRS(der)

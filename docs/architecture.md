@@ -90,7 +90,7 @@ MainActivity.kt : eciesChannel handler
           ▼
 EciesBleClient.buildEncryptedManufacturerData(address, identifier, 'lock')
           ├── GATT connect → desktop (phase 1 si pas de session)
-          │     Write char 0fe1 : TOKEN(32) || PK_phone(65)
+          │     Write char 0fe1 : TAG(32) || PK_phone(65)   (TAG = HMAC(psk, …), v2)
           │     ← Notify char 0fe1 : PK_dev(65)
           │     ECDH P-256 + HKDF-SHA256 → aes_key(32)
           │
@@ -170,7 +170,8 @@ Tout changement d'UUID **casse l'appairage existant** et doit être synchronisé
 | `target_device_id` | String | Adresse MAC BLE du PC cible |
 | `target_device_name` | String | Nom affiché du PC |
 | `pairing_identifier` | String | Identifiant d'appairage (ex. `AegisLock-hostname`) |
-| `pairing_secret` | String | PIN legacy (Phase 0 uniquement, obsolète post-Phase 1) |
+| `pairing_secret` | String | PIN legacy v1 (plus écrit en v2, effacé à la réinitialisation) |
+| `protocol_version` | int | `2` après un appairage v2 (psk dans `PskStore`) |
 | `display_name` | String | Nom de ce téléphone (affiché dans les advertisements) |
 | `desktop_payload_mode` | String | `'id_pin'` ou `'token'` |
 | `auto_lock_enabled` | Bool | Auto-lock BLE activé |

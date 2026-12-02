@@ -42,9 +42,11 @@ class BackgroundLockService {
     try { await _channel.invokeMethod<void>('resumeBeacon'); } catch (_) {}
   }
 
-  /// Stop the background lock service.
-  static Future<void> stop() async {
-    await _channel.invokeMethod<void>('stopAutoLockService');
+  /// Stop the background lock service. The service first sends `ping|off` so the
+  /// PC disarms its auto-lock. With [clearPsk], the service also forgets the pairing
+  /// psk once that last message has been sent (pairing reset).
+  static Future<void> stop({bool clearPsk = false}) async {
+    await _channel.invokeMethod<void>('stopAutoLockService', {'clearPsk': clearPsk});
   }
 
   /// Returns true if Android battery optimization is already disabled for

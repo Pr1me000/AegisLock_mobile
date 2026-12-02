@@ -63,6 +63,35 @@ class MainActivity : FlutterFragmentActivity() {
 						}
 					}
 				}
+				// psk d'appairage (protocole v2) : lue dans le QR, jamais envoyée en BLE.
+				"storePsk" -> {
+					val text = call.argument<String>("psk")
+					if (text.isNullOrBlank()) {
+						result.error("bad_args", "psk required", null)
+						return@setMethodCallHandler
+					}
+					executor.execute {
+						try {
+							val psk = PskStore.fromQrText(text)
+							try { PskStore.store(applicationContext, psk) } finally { psk.fill(0) }
+							runOnUiThread { result.success(null) }
+						} catch (t: Throwable) {
+							runOnUiThread { result.error("psk_invalid", t.message ?: t.toString(), null) }
+						}
+					}
+				}
+				"validatePsk" -> {
+					val text = call.argument<String>("psk") ?: ""
+					val ok = try { PskStore.fromQrText(text).fill(0); true } catch (_: Throwable) { false }
+					result.success(ok)
+				}
+				"hasPsk" -> result.success(PskStore.has(applicationContext))
+				"clearPsk" -> {
+					executor.execute {
+						PskStore.clear(applicationContext)
+						runOnUiThread { result.success(null) }
+					}
+				}
 				else -> result.notImplemented()
 			}
 		}
@@ -93,6 +122,25 @@ class MainActivity : FlutterFragmentActivity() {
 							runOnUiThread { result.success(pub) }
 						} catch (t: Throwable) {
 							runOnUiThread { result.error("provision_failed", t.message ?: t.toString(), null) }
+						}
+					}
+				}
+
+				// Enrôlement Windows v2 : pubKey(65) || HMAC(psk, "AegisLock-ENROLL-v1" || pubKey).
+				"buildEnrollPayload" -> {
+					executor.execute {
+						try {
+							val pub = signingClient.provisionSigningKey()
+							val psk = PskStore.load(applicationContext)
+								?: throw IllegalStateException("psk_missing")
+							val payload = try {
+								EciesBleClient.buildEnrollPayload(psk, pub)
+							} finally {
+								psk.fill(0)
+							}
+							runOnUiThread { result.success(payload) }
+						} catch (t: Throwable) {
+							runOnUiThread { result.error("enroll_failed", t.message ?: t.toString(), null) }
 						}
 					}
 				}
@@ -215,8 +263,10 @@ class MainActivity : FlutterFragmentActivity() {
 				}
 
 				"stopAutoLockService" -> {
+					val clearPsk = (call.arguments as? Map<*, *>)?.get("clearPsk") as? Boolean ?: false
 					val intent = Intent(this, LockForegroundService::class.java).apply {
 						action = LockForegroundService.ACTION_STOP
+						putExtra(LockForegroundService.EXTRA_CLEAR_PSK, clearPsk)
 					}
 					startService(intent)
 					result.success(null)
